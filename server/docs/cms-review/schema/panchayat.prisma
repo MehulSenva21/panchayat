@@ -1,0 +1,68 @@
+// Elected representatives and staff shown on the Panchayat profile.
+// A functionary is public profile data; it may be linked to a User account.
+
+enum FunctionaryKind {
+  ELECTED
+  STAFF
+}
+
+enum Designation {
+  SARPANCH
+  UP_SARPANCH
+  WARD_MEMBER
+  TALATI_CUM_MANTRI
+  /// Village Computer Entrepreneur (e-Gram centre operator).
+  VCE
+  CLERK
+  OTHER
+}
+
+enum ReservationCategory {
+  GENERAL
+  WOMEN
+  SC
+  SC_WOMEN
+  ST
+  ST_WOMEN
+  OBC
+  OBC_WOMEN
+}
+
+model PanchayatFunctionary {
+  id                  String               @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId     String               @db.Uuid
+  kind                FunctionaryKind
+  designation         Designation
+  /// LocalizedText (person name in each script).
+  name                Json
+  /// LocalizedText: custom title when designation = OTHER.
+  designationTitle    Json?
+  wardId              String?              @db.Uuid
+  gender              Gender?
+  reservationCategory ReservationCategory?
+  phone               String?              @db.VarChar(16)
+  /// Phone numbers are private unless the functionary consents to publish them.
+  isPhonePublic       Boolean              @default(false)
+  email               String?              @db.VarChar(254)
+  /// v0.5 website: e-mail addresses are private unless the functionary consents to publish them.
+  isEmailPublic       Boolean              @default(false)
+  /// v0.5 website: LocalizedText, short public biography (plain text).
+  bio                 Json?
+  photoId             String?              @db.Uuid
+  termStart           DateTime?            @db.Date
+  termEnd             DateTime?            @db.Date
+  isActive            Boolean              @default(true)
+  displayOrder        Int                  @default(0)
+  userId              String?              @db.Uuid
+  createdAt           DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime             @updatedAt @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat @relation(fields: [gramPanchayatId], references: [id])
+  /// Composite FK: ward of the same Panchayat.
+  ward          Ward?         @relation(fields: [wardId, gramPanchayatId], references: [id, gramPanchayatId])
+  photo         FileObject?   @relation("FunctionaryPhoto", fields: [photoId], references: [id], onDelete: SetNull)
+  user          User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([gramPanchayatId, isActive])
+  @@map("panchayat_functionaries")
+}

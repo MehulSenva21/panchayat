@@ -1,0 +1,122 @@
+// Department officers (stage 3 of geography / departments / officers). An officer PROFILE is a
+// record about a person working for a department; it never creates a sign-in account. Sign-in
+// access is given separately, through the existing appointment of the DEPARTMENT_OFFICER role.
+
+enum OfficerStatus {
+  ACTIVE
+  ON_LEAVE
+  INACTIVE
+  RETIRED
+}
+
+enum EmploymentType {
+  PERMANENT
+  CONTRACT
+  DEPUTATION
+  OUTSOURCED
+}
+
+enum OfficerAssignmentAction {
+  APPOINTED
+  TRANSFERRED
+  REDESIGNATED
+  STATUS_CHANGED
+}
+
+/// Kinds of officers (e.g. Talati-cum-Mantri, Engineer). A national list kept by administrators.
+model OfficerType {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  /// Unique; upper-case letters, digits, "_" and "-" (DB CHECK).
+  code        String   @unique @db.VarChar(64)
+  /// LocalizedText; unique per language, ignoring case (DB index).
+  name        Json
+  /// LocalizedText
+  description Json?
+  isActive    Boolean  @default(true)
+  createdById String?  @db.Uuid
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+
+  createdBy User?               @relation("OfficerTypeCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  officers  DepartmentOfficer[]
+
+  @@map("officer_types")
+}
+
+/// An officer's profile. The posting (jurisdiction) lies within the department's area and only
+/// the column of its own level is set (DB CHECK and trigger). Changes of department, posting,
+/// designation or status are written to officer_assignments by a trigger; a transfer needs a reason.
+model DepartmentOfficer {
+  id                String         @id @default(uuid(7)) @db.Uuid
+  /// Unique across the platform (DB CHECK on the format).
+  employeeId        String         @unique @db.VarChar(64)
+  /// LocalizedText: the officer's name in English and/or Gujarati.
+  name              Json
+  departmentId      String         @db.Uuid
+  officerTypeId     String         @db.Uuid
+  /// LocalizedText, e.g. "Deputy Engineer".
+  designation       Json
+  jurisdictionLevel ScopeLevel
+  stateId           String?        @db.Uuid
+  districtId        String?        @db.Uuid
+  talukaId          String?        @db.Uuid
+  gramPanchayatId   String?        @db.Uuid
+  /// Official contact (not the officer's personal number).
+  officePhone       String?        @db.VarChar(20)
+  officeEmail       String?        @db.VarChar(254)
+  /// LocalizedText
+  officeAddress     Json?
+  /// LocalizedText
+  responsibilities  Json?
+  joiningDate       DateTime?      @db.Date
+  employmentType    EmploymentType @default(PERMANENT)
+  status            OfficerStatus  @default(ACTIVE)
+  /// A live, private, clean WebP image (DB trigger department_officers_photo_check).
+  photoFileId       String?        @unique @db.Uuid
+  /// The sign-in account linked by an administrator (never created with the profile).
+  userId            String?        @unique @db.Uuid
+  createdById       String?        @db.Uuid
+  createdAt         DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime       @updatedAt @db.Timestamptz(3)
+
+  department    Department          @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  officerType   OfficerType         @relation(fields: [officerTypeId], references: [id], onDelete: Restrict)
+  state         State?              @relation(fields: [stateId], references: [id], onDelete: Restrict)
+  district      District?           @relation(fields: [districtId], references: [id], onDelete: Restrict)
+  taluka        Taluka?             @relation(fields: [talukaId], references: [id], onDelete: Restrict)
+  gramPanchayat GramPanchayat?      @relation(fields: [gramPanchayatId], references: [id], onDelete: Restrict)
+  photoFile     FileObject?         @relation("OfficerPhoto", fields: [photoFileId], references: [id], onDelete: Restrict)
+  user          User?               @relation("OfficerAccount", fields: [userId], references: [id], onDelete: Restrict)
+  createdBy     User?               @relation("OfficerCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  assignments   OfficerAssignment[]
+
+  @@index([departmentId, status])
+  @@index([jurisdictionLevel, stateId])
+  @@map("department_officers")
+}
+
+/// Appointment, transfer, redesignation and status history of an officer (written by a trigger).
+model OfficerAssignment {
+  id            BigInt                  @id @default(autoincrement())
+  officerId     String                  @db.Uuid
+  action        OfficerAssignmentAction
+  /// The department after the change.
+  departmentId  String                  @db.Uuid
+  /// { departmentId, officerTypeId, designation, jurisdictionLevel, stateId, districtId, talukaId,
+  /// gramPanchayatId, status } before (null for the appointment) and after.
+  before        Json?
+  after         Json
+  /// Required for transfers (DB trigger).
+  reason        String?                 @db.VarChar(1000)
+  effectiveFrom DateTime                @db.Date
+  actorId       String?                 @db.Uuid
+  createdAt     DateTime                @default(now()) @db.Timestamptz(3)
+
+  officer    DepartmentOfficer @relation(fields: [officerId], references: [id], onDelete: Restrict)
+  department Department        @relation("OfficerAssignmentDepartment", fields: [departmentId], references: [id], onDelete: Restrict)
+  actor      User?             @relation("OfficerAssignmentActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([officerId, createdAt])
+  @@index([departmentId, createdAt])
+  @@map("officer_assignments")
+}

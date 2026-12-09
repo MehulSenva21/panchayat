@@ -1,0 +1,107 @@
+// Public website CMS (v0.5): site configuration documents and content pages.
+//
+// Everything a Panchayat's public website shows comes from the database: the configuration
+// documents below (site settings, navigation, homepage, footer, important links, SEO defaults),
+// content pages (about the village, citizen services, contact …), and the existing content tables
+// (announcements, events, albums, banners, projects, schemes, documents, functionaries).
+//
+// Rich text: TipTap/ProseMirror JSON, one document per language: { "<languageCode>": { "type": "doc",
+// "content": [ … ] } }. Shape and size are checked by rich_text_is_valid() (DB CHECK), language keys by
+// enforce_registered_languages() (DB trigger); the node / mark allow-list is enforced by the API and the
+// renderer (docs/cms-review/DESIGN.md §7).
+
+enum SiteDocumentKind {
+  /// Site name, tagline, logo, favicon, languages, social links, location link, theme.
+  SETTINGS
+  /// Header menu (two levels).
+  NAVIGATION
+  /// Homepage sections: order, visibility, item counts.
+  HOMEPAGE
+  /// Footer columns and text.
+  FOOTER
+  /// "Important links" list (government portals etc.).
+  IMPORTANT_LINKS
+  /// Default title template, description and share image.
+  SEO_DEFAULTS
+}
+
+/// Versioned site configuration of one Panchayat. Each edit works on one open version (DRAFT ..
+/// APPROVED); publishing it archives the previously published version. At most one PUBLISHED and one
+/// open version per (Panchayat, kind) (partial unique indexes; "open" = never published = publishedAt
+/// IS NULL, which a DB CHECK keeps equivalent to contentStatus DRAFT..APPROVED). A published version is frozen (DB
+/// trigger): `data` never changes again and the only allowed change is PUBLISHED -> ARCHIVED.
+/// `data` follows the per-kind schema in DESIGN.md §5; the API validates it on every write.
+model SiteDocument {
+  id              String           @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId String           @db.Uuid
+  kind            SiteDocumentKind
+  /// 1, 2, 3 … per (Panchayat, kind); assigned by the API under a row lock.
+  version         Int
+  data            Json
+  /// The published version this one was copied from (null for the first). Lets the API refuse to
+  /// publish a draft that was started from an older version than the one now live.
+  basedOnId       String?          @db.Uuid
+  contentStatus   ContentStatus    @default(DRAFT)
+  publishedAt     DateTime?        @db.Timestamptz(3)
+  createdById     String?          @db.Uuid
+  createdAt       DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime         @updatedAt @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat  @relation("SiteDocumentPanchayat", fields: [gramPanchayatId], references: [id], onDelete: Restrict)
+  basedOn       SiteDocument?  @relation("SiteDocumentLineage", fields: [basedOnId], references: [id], onDelete: Restrict)
+  derived       SiteDocument[] @relation("SiteDocumentLineage")
+  createdBy     User?          @relation("SiteDocumentCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([gramPanchayatId, kind, version])
+  @@unique([gramPanchayatId, kind], map: "site_documents_published_key", where: raw("\"contentStatus\" = 'PUBLISHED'"))
+  @@unique([gramPanchayatId, kind], map: "site_documents_open_key", where: raw("\"publishedAt\" IS NULL"))
+  @@map("site_documents")
+}
+
+enum WebPageSection {
+  /// About the village: history, geography, culture, demographics notes …
+  ABOUT
+  /// Citizen services: certificates, taxes, how to apply …
+  SERVICES
+  /// Other information pages (RTI, citizen charter text, accessibility …).
+  INFORMATION
+  /// Contact page body (office details themselves come from the Panchayat profile).
+  CONTACT
+}
+
+/// A free content page of one Panchayat's website. URL: /<section path>/<slug>.
+model WebPage {
+  id              String         @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId String         @db.Uuid
+  section         WebPageSection
+  /// Lower-case ASCII words joined by dashes (DB CHECK); unique per Panchayat among non-deleted pages.
+  slug            String         @db.VarChar(120)
+  /// LocalizedText
+  title           Json
+  /// LocalizedText; listing / search snippet.
+  summary         Json?
+  /// Rich text per language (see file header); must not be empty once PUBLISHED (DB CHECK).
+  body            Json           @default("{}")
+  /// Optional cover image: an IMAGE asset of this Panchayat, its state or the platform (DB trigger).
+  coverAssetId    String?        @db.Uuid
+  /// { title?: LocalizedText, description?: LocalizedText, imageAssetId?: uuid, noIndex?: boolean } (DB CHECK on shape).
+  seo             Json?
+  sortOrder       Int            @default(0)
+  contentStatus   ContentStatus  @default(DRAFT)
+  publishAt       DateTime?      @db.Timestamptz(3)
+  expiresAt       DateTime?      @db.Timestamptz(3)
+  publishedAt     DateTime?      @db.Timestamptz(3)
+  createdById     String?        @db.Uuid
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime       @updatedAt @db.Timestamptz(3)
+  deletedAt       DateTime?      @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat @relation("WebPagePanchayat", fields: [gramPanchayatId], references: [id], onDelete: Restrict)
+  coverAsset    MediaAsset?   @relation("WebPageCover", fields: [coverAssetId], references: [id], onDelete: SetNull)
+  createdBy     User?         @relation("WebPageCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  banners       Banner[]      @relation("BannerLinkWebPage")
+
+  @@unique([gramPanchayatId, slug], map: "web_pages_slug_key", where: raw("\"deletedAt\" IS NULL"))
+  @@index([gramPanchayatId, section, contentStatus, sortOrder])
+  @@map("web_pages")
+}

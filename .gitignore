@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Build outputs
+dist/
+build/
+.next/
+coverage/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local development data
+.dev/
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Certificates and keys
+*.pem
+*.key
+*.p12

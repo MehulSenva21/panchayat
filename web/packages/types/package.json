@@ -1,0 +1,18 @@
+{
+  "name": "@gp/types",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Types shared by the web apps, mirroring the API's response shapes",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint ."
+  },
+  "devDependencies": {
+    "@gp/config": "*"
+  }
+}

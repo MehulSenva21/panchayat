@@ -1,0 +1,57 @@
+# Local development stack.
+#   docker compose up -d postgres redis       -> just the databases (run the API with npm run start:dev)
+#   docker compose --profile app up --build   -> databases + migrations + API container
+name: gram-panchayat
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: gp
+      POSTGRES_PASSWORD: gp_dev_password
+      POSTGRES_DB: gram_panchayat
+      # UTF-8 is required for Gujarati text and search (checked by the migration and at startup).
+      POSTGRES_INITDB_ARGS: '--encoding=UTF8 --locale=C.UTF-8'
+    ports: ['5432:5432']
+    volumes: ['pgdata:/var/lib/postgresql/data']
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U gp -d gram_panchayat']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--appendonly', 'yes']
+    ports: ['6379:6379']
+    volumes: ['redisdata:/data']
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    profiles: ['app']
+    build: { context: ., target: migrate }
+    environment:
+      DATABASE_URL: postgresql://gp:gp_dev_password@postgres:5432/gram_panchayat
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    profiles: ['app']
+    build: { context: ., target: runtime }
+    env_file: .env
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://gp:gp_dev_password@postgres:5432/gram_panchayat
+      REDIS_URL: redis://redis:6379
+    ports: ['3000:3000']
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  redisdata:

@@ -1,0 +1,18 @@
+{
+  "name": "gram-panchayat-dev",
+  "version": "0.1.0",
+  "description": "Digital Gram Panchayat: one-command local development for the API, Admin and Public websites",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev:all": "node scripts/dev-all.mjs",
+    "dev:stop": "node scripts/dev-stop.mjs",
+    "dev:api": "npm --prefix server run start:dev",
+    "dev:admin": "npm --prefix web run dev:admin",
+    "dev:public": "npm --prefix web run dev:public",
+    "dev:make-admin": "npm --prefix server run dev:make-admin --"
+  }
+}

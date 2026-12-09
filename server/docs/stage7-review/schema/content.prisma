@@ -1,0 +1,320 @@
+// Departments and contacts, government schemes, documents (multi-file, per language,
+// versioned) and announcements.
+
+enum SchemeLevel {
+  CENTRAL
+  STATE
+  DISTRICT
+  PANCHAYAT
+}
+
+enum SchemeSector {
+  AGRICULTURE
+  EDUCATION
+  EMPLOYMENT
+  HEALTH
+  HOUSING
+  INFRASTRUCTURE
+  RURAL_DEVELOPMENT
+  SANITATION
+  SOCIAL_WELFARE
+  WATER
+  WOMEN_AND_CHILD
+  OTHER
+}
+
+/// Government department / office, at any level (CHECK: scope id matches level).
+enum DepartmentReviewStatus {
+  /// Created from legacy free text; waiting for an administrator to classify it.
+  PENDING_REVIEW
+  /// Classified and in use.
+  CONFIRMED
+  /// Duplicate of another department (mergedIntoId); kept so historical links stay valid.
+  MERGED
+}
+
+enum DepartmentChangeAction {
+  RECLASSIFIED
+  CONFIRMED
+  MERGED
+  REOPENED
+}
+
+/// Government department. Rows created from v0.1 free text keep that text in legacyName
+/// (immutable) and start as PENDING_REVIEW. Every change of level, scope, review status or
+/// merge target is written to department_reclassifications by a DB trigger, which requires
+/// the acting user and a reason (SET LOCAL app.actor_id / app.change_reason). Legacy rows
+/// cannot be deleted.
+model Department {
+  id           String                 @id @default(uuid(7)) @db.Uuid
+  code         String                 @unique @db.VarChar(64)
+  level        ScopeLevel
+  legacyName   String?                @db.VarChar(200)
+  reviewStatus DepartmentReviewStatus @default(CONFIRMED)
+  mergedIntoId String?                @db.Uuid
+  stateId      String?                @db.Uuid
+  districtId   String?                @db.Uuid
+  talukaId     String?                @db.Uuid
+  /// LocalizedText
+  name         Json
+  /// LocalizedText
+  description  Json?
+  phone        String?                @db.VarChar(20)
+  email        String?                @db.VarChar(254)
+  website      String?                @db.VarChar(500)
+  isActive     Boolean                @default(true)
+  createdAt    DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime               @updatedAt @db.Timestamptz(3)
+
+  state           State?                       @relation(fields: [stateId], references: [id])
+  district        District?                    @relation(fields: [districtId], references: [id])
+  taluka          Taluka?                      @relation(fields: [talukaId], references: [id])
+  mergedInto      Department?                  @relation("DepartmentMerge", fields: [mergedIntoId], references: [id], onDelete: Restrict)
+  mergedFrom      Department[]                 @relation("DepartmentMerge")
+  contacts        DepartmentContact[]
+  schemes         Scheme[]
+  changes         DepartmentReclassification[] @relation("DepartmentReclassificationSubject")
+  mergedChanges   DepartmentReclassification[] @relation("DepartmentReclassificationTarget")
+  roleAssignments RoleAssignment[]
+
+  @@index([level, stateId])
+  @@index([reviewStatus])
+  @@map("departments")
+}
+
+/// Append-only history of department reclassification (written by DB trigger).
+model DepartmentReclassification {
+  id           BigInt                 @id @default(autoincrement())
+  departmentId String                 @db.Uuid
+  action       DepartmentChangeAction
+  /// { level, stateId, districtId, talukaId, reviewStatus, mergedIntoId, name } before / after.
+  before       Json
+  after        Json
+  mergedIntoId String?                @db.Uuid
+  reason       String                 @db.VarChar(1000)
+  actorId      String                 @db.Uuid
+  createdAt    DateTime               @default(now()) @db.Timestamptz(3)
+
+  department Department  @relation("DepartmentReclassificationSubject", fields: [departmentId], references: [id], onDelete: Restrict)
+  mergedInto Department? @relation("DepartmentReclassificationTarget", fields: [mergedIntoId], references: [id], onDelete: Restrict)
+  actor      User        @relation("DepartmentReclassificationActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([departmentId, createdAt])
+  @@map("department_reclassifications")
+}
+
+/// Public contact point of a department (helpline, officer by designation).
+model DepartmentContact {
+  id               String   @id @default(uuid(7)) @db.Uuid
+  departmentId     String   @db.Uuid
+  /// LocalizedText, e.g. "District Health Officer".
+  designationTitle Json
+  /// LocalizedText (optional officer name).
+  name             Json?
+  phone            String?  @db.VarChar(20)
+  email            String?  @db.VarChar(254)
+  isPublic         Boolean  @default(true)
+  displayOrder     Int      @default(0)
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime @updatedAt @db.Timestamptz(3)
+
+  department Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  @@index([departmentId])
+  @@map("department_contacts")
+}
+
+model Scheme {
+  id                String        @id @default(uuid(7)) @db.Uuid
+  code              String        @unique @db.VarChar(64)
+  level             SchemeLevel
+  sector            SchemeSector
+  /// Set for state schemes; null for central schemes.
+  stateId           String?       @db.Uuid
+  /// Set only for Panchayat-specific schemes.
+  gramPanchayatId   String?       @db.Uuid
+  departmentId      String?       @db.Uuid
+  /// LocalizedText fields
+  name              Json
+  summary           Json?
+  description       Json?
+  eligibility       Json?
+  benefits          Json?
+  howToApply        Json?
+  requiredDocuments Json?
+  officialUrl       String?       @db.VarChar(500)
+  startDate         DateTime?     @db.Date
+  endDate           DateTime?     @db.Date
+  contentStatus     ContentStatus @default(DRAFT)
+  publishedAt       DateTime?     @db.Timestamptz(3)
+  createdById       String?       @db.Uuid
+  createdAt         DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime      @updatedAt @db.Timestamptz(3)
+  deletedAt         DateTime?     @db.Timestamptz(3)
+
+  state              State?              @relation(fields: [stateId], references: [id])
+  gramPanchayat      GramPanchayat?      @relation(fields: [gramPanchayatId], references: [id])
+  department         Department?         @relation(fields: [departmentId], references: [id])
+  createdBy          User?               @relation("SchemeCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  documents          Document[]
+  projects           Project[]
+  banners            Banner[]            @relation("BannerLinkScheme")
+  fundAllocations    FundAllocation[]
+  revenueReceipts    RevenueReceipt[]
+  expenses           Expense[]
+  fundAccounts       FundAccount[]
+  financeDailyTotals FinanceDailyTotal[]
+
+  @@index([contentStatus, level, sector])
+  @@index([stateId])
+  @@index([gramPanchayatId])
+  @@map("schemes")
+}
+
+enum DocumentCategory {
+  GOVERNMENT_RESOLUTION
+  CIRCULAR
+  NOTIFICATION
+  FORM
+  BUDGET
+  AUDIT_REPORT
+  MEETING_MINUTES
+  CITIZEN_CHARTER
+  RTI_DISCLOSURE
+  TENDER
+  REPORT
+  OTHER
+}
+
+/// A document record. The files (any number, any language, versioned) are in document_files.
+model Document {
+  id              String           @id @default(uuid(7)) @db.Uuid
+  category        DocumentCategory
+  /// Owner: a Panchayat, a state (gramPanchayatId null), or national (both null).
+  gramPanchayatId String?          @db.Uuid
+  stateId         String?          @db.Uuid
+  schemeId        String?          @db.Uuid
+  /// LocalizedText
+  title           Json
+  /// LocalizedText
+  description     Json?
+  referenceNumber String?          @db.VarChar(120)
+  issuedOn        DateTime?        @db.Date
+  contentStatus   ContentStatus    @default(DRAFT)
+  publishedAt     DateTime?        @db.Timestamptz(3)
+  createdById     String?          @db.Uuid
+  createdAt       DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime         @updatedAt @db.Timestamptz(3)
+  deletedAt       DateTime?        @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat? @relation(fields: [gramPanchayatId], references: [id])
+  state         State?         @relation(fields: [stateId], references: [id])
+  scheme        Scheme?        @relation(fields: [schemeId], references: [id], onDelete: SetNull)
+  createdBy     User?          @relation("DocumentCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  files         DocumentFile[]
+  banners       Banner[]       @relation("BannerLinkDocument")
+
+  @@index([gramPanchayatId, contentStatus, category])
+  @@index([stateId, contentStatus])
+  @@map("documents")
+}
+
+enum DocumentFileKind {
+  MAIN
+  ANNEXURE
+  SUMMARY
+  OTHER
+}
+
+/// A file attached to a document. Many per document and per language; replacing a file
+/// creates a new version (supersedesId) instead of overwriting.
+/// Language tags: a registered language code ("en", "gu"), "mul" (= API "both", bilingual)
+/// or "und" (language-neutral). contentLanguages lists the languages inside the file
+/// (CHECK keeps tag and list consistent; trigger checks codes are registered).
+model DocumentFile {
+  id               String           @id @default(uuid(7)) @db.Uuid
+  documentId       String           @db.Uuid
+  fileId           String           @db.Uuid
+  kind             DocumentFileKind @default(MAIN)
+  languageTag      String           @db.VarChar(12)
+  contentLanguages String[]         @default([])
+  /// LocalizedText (optional label, e.g. "Annexure A").
+  title            Json?
+  version          Int              @default(1) @db.SmallInt
+  supersedesId     String?          @unique @db.Uuid
+  isCurrent        Boolean          @default(true)
+  displayOrder     Int              @default(0)
+  uploadedById     String?          @db.Uuid
+  createdAt        DateTime         @default(now()) @db.Timestamptz(3)
+
+  document     Document      @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  file         FileObject    @relation(fields: [fileId], references: [id])
+  supersedes   DocumentFile? @relation("DocumentFileVersions", fields: [supersedesId], references: [id])
+  supersededBy DocumentFile? @relation("DocumentFileVersions")
+  uploadedBy   User?         @relation("DocumentFileUploadedBy", fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([documentId, isCurrent])
+  @@map("document_files")
+}
+
+enum AnnouncementCategory {
+  GENERAL
+  MEETING
+  SCHEME
+  TAX
+  HEALTH
+  WATER_AND_ELECTRICITY
+  EVENT
+  EMERGENCY
+  OTHER
+}
+
+enum AnnouncementPriority {
+  NORMAL
+  HIGH
+  URGENT
+}
+
+/// Notice at any hierarchy level (CHECK: scope id matches scopeLevel).
+model Announcement {
+  id               String               @id @default(uuid(7)) @db.Uuid
+  scopeLevel       ScopeLevel
+  stateId          String?              @db.Uuid
+  districtId       String?              @db.Uuid
+  talukaId         String?              @db.Uuid
+  gramPanchayatId  String?              @db.Uuid
+  category         AnnouncementCategory
+  priority         AnnouncementPriority @default(NORMAL)
+  /// LocalizedText
+  title            Json
+  /// LocalizedText
+  body             Json
+  attachmentFileId String?              @db.Uuid
+  meetingId        String?              @db.Uuid
+  publishAt        DateTime?            @db.Timestamptz(3)
+  expiresAt        DateTime?            @db.Timestamptz(3)
+  contentStatus    ContentStatus        @default(DRAFT)
+  publishedAt      DateTime?            @db.Timestamptz(3)
+  sendPush         Boolean              @default(false)
+  pushSentAt       DateTime?            @db.Timestamptz(3)
+  createdById      String?              @db.Uuid
+  createdAt        DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime             @updatedAt @db.Timestamptz(3)
+  deletedAt        DateTime?            @db.Timestamptz(3)
+
+  state         State?            @relation(fields: [stateId], references: [id])
+  district      District?         @relation(fields: [districtId], references: [id])
+  taluka        Taluka?           @relation(fields: [talukaId], references: [id])
+  gramPanchayat GramPanchayat?    @relation(fields: [gramPanchayatId], references: [id])
+  attachment    FileObject?       @relation("AnnouncementAttachment", fields: [attachmentFileId], references: [id], onDelete: SetNull)
+  /// Composite FK: a meeting of the same Panchayat.
+  meeting       GramSabhaMeeting? @relation(fields: [meetingId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  createdBy     User?             @relation("AnnouncementCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  banners       Banner[]          @relation("BannerLinkAnnouncement")
+
+  @@index([gramPanchayatId, contentStatus, publishedAt])
+  @@index([talukaId, contentStatus])
+  @@index([districtId, contentStatus])
+  @@index([stateId, contentStatus])
+  @@map("announcements")
+}

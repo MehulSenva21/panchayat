@@ -1,0 +1,25 @@
+{
+  "name": "@gp/validation",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zod schemas shared by the web apps, matching the API's validation rules",
+  "type": "module",
+  "sideEffects": [
+    "./src/zod.ts"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "node --import @gp/config/test/register --test 'src/**/*.test.ts'"
+  },
+  "dependencies": {
+    "@gp/types": "*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@gp/config": "*"
+  }
+}

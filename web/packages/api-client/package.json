@@ -1,0 +1,22 @@
+{
+  "name": "@gp/api-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Typed fetch client for the Gram Panchayat API, shared by the web apps",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "node --import @gp/config/test/register --test 'src/**/*.test.ts'"
+  },
+  "dependencies": {
+    "@gp/types": "*"
+  },
+  "devDependencies": {
+    "@gp/config": "*"
+  }
+}

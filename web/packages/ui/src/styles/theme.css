@@ -1,0 +1,132 @@
+/*
+ * Gram Panchayat design system — Tailwind CSS v4 tokens shared by the admin and public websites.
+ * Each app's globals.css imports this file once, right after `@import 'tailwindcss';`.
+ *
+ * Breakpoints are Tailwind's defaults (mobile first): sm 40rem (640px), md 48rem (768px),
+ * lg 64rem (1024px), xl 80rem (1280px), 2xl 96rem (1536px).
+ * The type scale and spacing scale are Tailwind's defaults (spacing step 0.25rem).
+ * Contrast: every text colour below meets WCAG 2.2 AA (4.5:1) on surface and canvas;
+ * the focus ring and form-control borders meet 3:1 against both.
+ */
+
+/* Scan the design-system components for class names (apps scan their own folders). */
+@source '../';
+
+@theme {
+  /* Brand: a neutral civic blue. Not an official government colour; replace when a brand exists. */
+  --color-primary-50: #eef6fb;
+  --color-primary-100: #d5e9f5;
+  --color-primary-200: #aed3ea;
+  --color-primary-300: #7bb5da;
+  --color-primary-400: #4692c3;
+  --color-primary-500: #2474a8;
+  --color-primary-600: #1a5d8c;
+  --color-primary-700: #164b72;
+  --color-primary-800: #143f5f;
+  --color-primary-900: #12344e;
+  --color-primary-950: #0b2135;
+
+  /* Status colours: 50 background, 200 border, 600 icon, 700 text / solid, 800 strong text. */
+  --color-success-50: #f0fdf4;
+  --color-success-200: #bbf7d0;
+  --color-success-600: #16a34a;
+  --color-success-700: #15803d;
+  --color-success-800: #166534;
+  --color-warning-50: #fffbeb;
+  --color-warning-200: #fde68a;
+  --color-warning-600: #d97706;
+  --color-warning-700: #b45309;
+  --color-warning-800: #92400e;
+  --color-danger-50: #fef2f2;
+  --color-danger-200: #fecaca;
+  --color-danger-600: #dc2626;
+  --color-danger-700: #b91c1c;
+  --color-danger-800: #991b1b;
+
+  /* Semantic surfaces and text (light theme). */
+  --color-canvas: #f8fafc;
+  --color-surface: #ffffff;
+  --color-surface-muted: #f1f5f9;
+  --color-border: #e2e8f0;
+  --color-border-strong: #cbd5e1;
+  /* Edge of form controls: 3:1 against surface, canvas and surface-muted (WCAG 1.4.11). */
+  --color-border-control: #7d8ba1;
+  --color-fg: #0f172a;
+  --color-fg-muted: #475569;
+  --color-fg-subtle: #64748b;
+  --color-ring: #2474a8;
+
+  /* Radius: `rounded-field` for controls, `rounded-card` for panels. */
+  --radius-field: 0.5rem;
+  --radius-card: 0.75rem;
+
+  /* Elevation. */
+  --shadow-card: 0 1px 2px 0 rgb(15 23 42 / 0.06), 0 1px 3px 0 rgb(15 23 42 / 0.08);
+  --shadow-overlay: 0 10px 30px -5px rgb(15 23 42 / 0.2), 0 4px 10px -6px rgb(15 23 42 / 0.12);
+}
+
+/*
+ * Fonts: Noto Sans for Latin text and Noto Sans Gujarati for Gujarati, both self-hosted by next/font
+ * (each app sets the two CSS variables on <html>). The browser picks the Gujarati font per glyph.
+ * Fallbacks: the installed Noto fonts, then the Gujarati fonts shipped with Windows (Shruti, Nirmala UI)
+ * and macOS/iOS (Gujarati Sangam MN), then the system UI font.
+ */
+@theme inline {
+  --font-sans:
+    var(--font-noto-sans, 'Noto Sans'), var(--font-noto-gujarati, 'Noto Sans Gujarati'), 'Nirmala UI', Shruti,
+    'Gujarati Sangam MN', system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  /*
+   * Gujarati has tall vowel signs above and below the letters, so it needs more line height than
+   * Latin text. Tailwind's text-* utilities read these variables, so any element in a Gujarati
+   * context (lang="gu") gets the taller leading automatically, without clipping.
+   */
+  :lang(gu) {
+    line-height: 1.75;
+    --text-xs--line-height: 1.7;
+    --text-sm--line-height: 1.7;
+    --text-base--line-height: 1.75;
+    --text-lg--line-height: 1.7;
+    --text-xl--line-height: 1.6;
+    --text-2xl--line-height: 1.5;
+    --text-3xl--line-height: 1.45;
+    --text-4xl--line-height: 1.4;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--color-canvas);
+    font-family: var(--font-sans);
+    color: var(--color-fg);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  /* One visible focus style for every interactive element (keyboard focus only). */
+  :focus-visible {
+    outline: 2px solid var(--color-ring);
+    outline-offset: 2px;
+  }
+
+  /* Stop the page behind an open modal dialog from scrolling. */
+  html:has(dialog[open]:modal) {
+    overflow: hidden;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}

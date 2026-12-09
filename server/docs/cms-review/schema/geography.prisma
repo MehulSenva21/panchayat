@@ -1,0 +1,325 @@
+// Administrative hierarchy:
+//   State -> District (Jilla) -> Taluka (Block/Tehsil/Mandal elsewhere) -> Gram Panchayat
+//   Gram Panchayat -> Village (1..n: group "Juth" GP) -> Locality (falia / hamlet / area)
+//   Gram Panchayat -> Ward (optionally within a village); a Locality may sit in a ward.
+// lgdCode = Local Government Directory code: nullable until verified, unique when set.
+// Copied ancestor ids (stateId, districtId) are enforced by composite FKs (G7): a Taluka's
+// stateId must equal its District's stateId; a GP's (districtId, stateId) must equal its Taluka's.
+
+model State {
+  id                  String   @id @default(uuid(7)) @db.Uuid
+  lgdCode             Int?     @unique
+  /// Short code used in ticket numbers, e.g. "GJ".
+  code                String   @unique @db.VarChar(8)
+  /// LocalizedText
+  name                Json
+  defaultLanguageCode String   @default("en") @db.VarChar(12)
+  /// Only onboarded states are visible on the platform.
+  isActive            Boolean  @default(false)
+  createdAt           DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime @updatedAt @db.Timestamptz(3)
+
+  defaultLanguage     Language            @relation("StateDefaultLanguage", fields: [defaultLanguageCode], references: [code])
+  districts           District[]
+  talukas             Taluka[]
+  gramPanchayats      GramPanchayat[]
+  languages           StateLanguage[]
+  localizationRules   LocalizationRule[]
+  workflowPolicies    WorkflowPolicy[]
+  translationStatuses TranslationStatus[]
+  searchEntries       SearchEntry[]
+  roleAssignments     RoleAssignment[]
+  permissionGrants    PermissionGrant[]
+  grievanceCategories GrievanceCategory[]
+  departments         Department[]
+  schemes             Scheme[]
+  documents           Document[]
+  announcements       Announcement[]
+  fundSources         FundSource[]
+  accountHeads        AccountHead[]
+  expenseCategories   ExpenseCategory[]
+  localityTypes       LocalityType[]
+  rolePermissions     RolePermission[]
+  mediaCategories     MediaCategory[]     @relation("MediaCategoryState")
+  mediaTags           MediaTag[]          @relation("MediaTagState")
+  mediaAssets         MediaAsset[]        @relation("MediaAssetState")
+  albums              Album[]             @relation("AlbumState")
+  events              Event[]             @relation("EventState")
+  banners             Banner[]            @relation("BannerState")
+
+  @@map("states")
+}
+
+model District {
+  id        String   @id @default(uuid(7)) @db.Uuid
+  lgdCode   Int?     @unique
+  stateId   String   @db.Uuid
+  /// LocalizedText
+  name      Json
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  state            State             @relation(fields: [stateId], references: [id])
+  talukas          Taluka[]
+  gramPanchayats   GramPanchayat[]
+  searchEntries    SearchEntry[]
+  roleAssignments  RoleAssignment[]
+  permissionGrants PermissionGrant[]
+  departments      Department[]
+  announcements    Announcement[]
+
+  /// Target of composite FKs that keep copied stateId consistent.
+  @@unique([id, stateId])
+  @@index([stateId])
+  @@map("districts")
+}
+
+model Taluka {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  lgdCode    Int?     @unique
+  districtId String   @db.Uuid
+  stateId    String   @db.Uuid
+  /// LocalizedText
+  name       Json
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+
+  /// Composite FK: (districtId, stateId) must match the District row (G7).
+  district         District          @relation(fields: [districtId, stateId], references: [id, stateId])
+  state            State             @relation(fields: [stateId], references: [id])
+  gramPanchayats   GramPanchayat[]
+  searchEntries    SearchEntry[]
+  roleAssignments  RoleAssignment[]
+  permissionGrants PermissionGrant[]
+  departments      Department[]
+  announcements    Announcement[]
+
+  @@unique([id, districtId, stateId])
+  @@index([districtId])
+  @@index([stateId])
+  @@map("talukas")
+}
+
+/// The tenant, with the public Panchayat profile.
+model GramPanchayat {
+  id               String  @id @default(uuid(7)) @db.Uuid
+  lgdCode          Int?    @unique
+  talukaId         String  @db.Uuid
+  districtId       String  @db.Uuid
+  stateId          String  @db.Uuid
+  /// LocalizedText
+  name             Json
+  /// URL-friendly identifier, unique on the platform.
+  slug             String  @unique @db.VarChar(180)
+  /// "Juth" (group) Gram Panchayat covering more than one village.
+  isGroupPanchayat Boolean @default(false)
+  /// Members elected unopposed (Samras Gram Panchayat, Gujarat).
+  isSamras         Boolean @default(false)
+  /// Onboarded; inactive Panchayats are hidden from public APIs.
+  isActive         Boolean @default(false)
+
+  // --- Profile --------------------------------------------------------------
+  /// LocalizedText
+  about           Json?
+  /// LocalizedText
+  address         Json?
+  pincode         String?  @db.VarChar(6)
+  officePhone     String?  @db.VarChar(20)
+  officeEmail     String?  @db.VarChar(254)
+  /// LocalizedText
+  officeHours     Json?
+  establishedYear Int?     @db.SmallInt
+  latitude        Decimal? @db.Decimal(9, 6)
+  longitude       Decimal? @db.Decimal(9, 6)
+  areaSqKm        Decimal? @db.Decimal(10, 2)
+  coverPhotoId    String?  @db.Uuid
+
+  // --- Demographics (Census / Panchayat records) -----------------------------
+  censusYear       Int? @db.SmallInt
+  totalPopulation  Int?
+  malePopulation   Int?
+  femalePopulation Int?
+  scPopulation     Int?
+  stPopulation     Int?
+  households       Int?
+
+  // --- Elections ------------------------------------------------------------
+  lastElectionDate DateTime? @db.Date
+  termEndsOn       DateTime? @db.Date
+
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  /// Composite FK: (talukaId, districtId, stateId) must match the Taluka row (G7).
+  taluka     Taluka      @relation(fields: [talukaId, districtId, stateId], references: [id, districtId, stateId])
+  district   District    @relation(fields: [districtId], references: [id])
+  state      State       @relation(fields: [stateId], references: [id])
+  coverPhoto FileObject? @relation("GramPanchayatCoverPhoto", fields: [coverPhotoId], references: [id], onDelete: SetNull)
+
+  villages             Village[]
+  wards                Ward[]
+  localities           Locality[]
+  functionaries        PanchayatFunctionary[]
+  residents            User[]
+  roleAssignments      RoleAssignment[]
+  permissionGrants     PermissionGrant[]
+  files                FileObject[]               @relation("FileOwnerPanchayat")
+  translationStatuses  TranslationStatus[]
+  translationRevisions TranslationRevision[]
+  searchEntries        SearchEntry[]
+  verificationRecords  VerificationRecord[]
+  grievances           Grievance[]
+  schemes              Scheme[]
+  documents            Document[]
+  announcements        Announcement[]
+  budgets              Budget[]
+  fundAllocations      FundAllocation[]
+  revenueReceipts      RevenueReceipt[]
+  expenses             Expense[]
+  fundAccounts         FundAccount[]
+  yearClosings         FinancialYearClosing[]
+  financeDailyTotals   FinanceDailyTotal[]
+  projects             Project[]
+  meetings             GramSabhaMeeting[]
+  resolutions          Resolution[]
+  mediaCategories      MediaCategory[]            @relation("MediaCategoryPanchayat")
+  mediaTags            MediaTag[]                 @relation("MediaTagPanchayat")
+  mediaAssets          MediaAsset[]               @relation("MediaAssetPanchayat")
+  albums               Album[]                    @relation("AlbumPanchayat")
+  events               Event[]                    @relation("EventPanchayat")
+  banners              Banner[]                   @relation("BannerPanchayat")
+  siteDocuments        SiteDocument[]             @relation("SiteDocumentPanchayat")
+  webPages             WebPage[]                  @relation("WebPagePanchayat")
+  notificationSubs     NotificationSubscription[]
+  broadcasts           NotificationBroadcast[]
+
+  @@index([talukaId])
+  @@index([districtId])
+  @@index([stateId, isActive])
+  @@map("gram_panchayats")
+}
+
+model Village {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  lgdCode         Int?     @unique
+  gramPanchayatId String   @db.Uuid
+  /// LocalizedText
+  name            Json
+  population      Int?
+  households      Int?
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  gramPanchayat    GramPanchayat              @relation(fields: [gramPanchayatId], references: [id])
+  wards            Ward[]
+  localities       Locality[]
+  residents        User[]
+  grievances       Grievance[]
+  projects         Project[]
+  events           Event[]
+  notificationSubs NotificationSubscription[]
+  broadcasts       NotificationBroadcast[]
+
+  /// Target of tenant-safe composite FKs (id, gramPanchayatId).
+  @@unique([id, gramPanchayatId])
+  @@index([gramPanchayatId])
+  @@map("villages")
+}
+
+model Ward {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId String   @db.Uuid
+  villageId       String?  @db.Uuid
+  number          Int      @db.SmallInt
+  /// LocalizedText
+  name            Json?
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat @relation(fields: [gramPanchayatId], references: [id])
+  /// Composite FK: the village must belong to the same Panchayat.
+  village       Village?      @relation(fields: [villageId, gramPanchayatId], references: [id, gramPanchayatId])
+
+  localities       Locality[]
+  events           Event[]
+  residents        User[]
+  notificationSubs NotificationSubscription[]
+  broadcasts       NotificationBroadcast[]
+  functionaries    PanchayatFunctionary[]
+  grievances       Grievance[]
+  projects         Project[]
+
+  @@unique([gramPanchayatId, number])
+  @@unique([id, gramPanchayatId])
+  @@map("wards")
+}
+
+/// Falia / hamlet / area / society / street inside a village (G2).
+/// Configurable kinds of locality: falia (ફળિયું), hamlet, area, society, street, … .
+/// Platform rows (stateId NULL) apply everywhere; a state may add its own kinds.
+model LocalityType {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  /// Stable identifier, e.g. "FALIA" (DB CHECK: upper case, digits, underscore).
+  code           String   @db.VarChar(32)
+  stateId        String?  @db.Uuid
+  /// LocalizedText
+  name           Json
+  /// LocalizedText
+  description    Json?
+  /// Whether localities of this kind may contain sub-localities.
+  allowsChildren Boolean  @default(true)
+  sortOrder      Int      @default(0)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(3)
+
+  state      State?     @relation(fields: [stateId], references: [id])
+  localities Locality[]
+
+  @@unique([code], map: "locality_types_platform_key", where: raw("\"stateId\" IS NULL"))
+  @@unique([stateId, code], map: "locality_types_state_key", where: raw("\"stateId\" IS NOT NULL"))
+  @@map("locality_types")
+}
+
+/// Area inside a village (falia, hamlet, society, street …). Localities may nest (parentId),
+/// e.g. a street inside a society; villages without such structure simply have none.
+/// DB triggers: the parent is in the same village, its type allows children, no cycles,
+/// at most 4 levels; the type is a platform type or one of the Panchayat's state.
+model Locality {
+  id              String   @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId String   @db.Uuid
+  villageId       String   @db.Uuid
+  wardId          String?  @db.Uuid
+  parentId        String?  @db.Uuid
+  typeId          String   @db.Uuid
+  /// LocalizedText
+  name            Json
+  latitude        Decimal? @db.Decimal(9, 6)
+  longitude       Decimal? @db.Decimal(9, 6)
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat @relation(fields: [gramPanchayatId], references: [id])
+  village       Village       @relation(fields: [villageId, gramPanchayatId], references: [id, gramPanchayatId])
+  ward          Ward?         @relation(fields: [wardId, gramPanchayatId], references: [id, gramPanchayatId])
+  parent        Locality?     @relation("LocalityTree", fields: [parentId, gramPanchayatId], references: [id, gramPanchayatId])
+  type          LocalityType  @relation(fields: [typeId], references: [id])
+
+  children         Locality[]                 @relation("LocalityTree")
+  residents        User[]
+  grievances       Grievance[]
+  projects         Project[]
+  events           Event[]
+  notificationSubs NotificationSubscription[]
+  broadcasts       NotificationBroadcast[]
+
+  @@unique([id, gramPanchayatId])
+  @@index([gramPanchayatId, isActive])
+  @@index([villageId])
+  @@index([parentId])
+  @@index([typeId])
+  @@map("localities")
+}

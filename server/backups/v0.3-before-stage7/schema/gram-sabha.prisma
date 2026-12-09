@@ -1,0 +1,100 @@
+// Gram Sabha meetings and resolutions.
+
+enum MeetingType {
+  ORDINARY
+  SPECIAL
+  WARD_SABHA
+  MAHILA_SABHA
+}
+
+enum MeetingStatus {
+  SCHEDULED
+  HELD
+  POSTPONED
+  CANCELLED
+}
+
+model GramSabhaMeeting {
+  id               String        @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId  String        @db.Uuid
+  type             MeetingType   @default(ORDINARY)
+  /// LocalizedText
+  title            Json
+  /// LocalizedText
+  agenda           Json?
+  /// LocalizedText
+  venue            Json?
+  scheduledAt      DateTime      @db.Timestamptz(3)
+  status           MeetingStatus @default(SCHEDULED)
+  heldAt           DateTime?     @db.Timestamptz(3)
+  totalAttendance  Int?
+  maleAttendance   Int?
+  femaleAttendance Int?
+  scAttendance     Int?
+  stAttendance     Int?
+  quorumMet        Boolean?
+  /// LocalizedText summary of the minutes.
+  minutes          Json?
+  minutesFileId    String?       @db.Uuid
+  contentStatus    ContentStatus @default(DRAFT)
+  publishedAt      DateTime?     @db.Timestamptz(3)
+  createdById      String?       @db.Uuid
+  createdAt        DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime      @updatedAt @db.Timestamptz(3)
+  deletedAt        DateTime?     @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat  @relation(fields: [gramPanchayatId], references: [id])
+  minutesFile   FileObject?    @relation("MeetingMinutesFile", fields: [minutesFileId], references: [id], onDelete: SetNull)
+  createdBy     User?          @relation("MeetingCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  resolutions   Resolution[]
+  announcements Announcement[]
+  events        Event[]
+
+  @@unique([id, gramPanchayatId])
+  @@index([gramPanchayatId, scheduledAt])
+  @@index([gramPanchayatId, contentStatus])
+  @@map("gram_sabha_meetings")
+}
+
+enum ResolutionStatus {
+  PROPOSED
+  PASSED
+  REJECTED
+  DEFERRED
+}
+
+model Resolution {
+  id               String           @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId  String           @db.Uuid
+  meetingId        String?          @db.Uuid
+  resolutionNumber String           @db.VarChar(64)
+  /// LocalizedText
+  title            Json
+  /// LocalizedText
+  text             Json
+  status           ResolutionStatus @default(PROPOSED)
+  passedOn         DateTime?        @db.Date
+  votesFor         Int?
+  votesAgainst     Int?
+  abstentions      Int?
+  fileId           String?          @db.Uuid
+  contentStatus    ContentStatus    @default(DRAFT)
+  publishedAt      DateTime?        @db.Timestamptz(3)
+  createdById      String?          @db.Uuid
+  createdAt        DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime         @updatedAt @db.Timestamptz(3)
+  deletedAt        DateTime?        @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat     @relation(fields: [gramPanchayatId], references: [id])
+  /// Composite FK: a meeting of the same Panchayat.
+  meeting       GramSabhaMeeting? @relation(fields: [meetingId, gramPanchayatId], references: [id, gramPanchayatId])
+  file          FileObject?       @relation("ResolutionFile", fields: [fileId], references: [id], onDelete: SetNull)
+  createdBy     User?             @relation("ResolutionCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  budgets       Budget[]
+  projects      Project[]
+
+  @@unique([id, gramPanchayatId])
+  @@unique([gramPanchayatId, resolutionNumber], map: "resolutions_number_key", where: raw("\"deletedAt\" IS NULL"))
+  @@index([meetingId])
+  @@map("resolutions")
+}

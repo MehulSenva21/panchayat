@@ -1,0 +1,30 @@
+// Cross-cutting platform table: the tamper-evident audit trail.
+
+/// Append-only audit trail (UPDATE/DELETE/TRUNCATE blocked by trigger). Each row stores the
+/// SHA-256 of the previous row (prevHash) and of itself (hash), set by a BEFORE INSERT
+/// trigger under an advisory lock, so any later tampering breaks the chain and is detectable.
+/// No foreign keys on purpose: entries must outlive the rows they describe.
+model AuditLog {
+  id              BigInt   @id @default(autoincrement())
+  actorId         String?  @db.Uuid
+  actorRoles      String[] @default([])
+  action          String   @db.VarChar(64)
+  entityType      String   @db.VarChar(64)
+  entityId        String?  @db.VarChar(64)
+  gramPanchayatId String?  @db.Uuid
+  /// { before, after } snapshot of changed fields (personal data masked).
+  changes         Json?
+  ipAddress       String?  @db.VarChar(64)
+  userAgent       String?  @db.VarChar(512)
+  requestId       String?  @db.VarChar(64)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  prevHash        String?  @db.VarChar(64)
+  /// Set by trigger; the default only satisfies NOT NULL before the trigger runs.
+  hash            String   @default("") @db.VarChar(64)
+
+  @@index([entityType, entityId])
+  @@index([actorId, createdAt])
+  @@index([gramPanchayatId, createdAt])
+  @@index([createdAt])
+  @@map("audit_logs")
+}

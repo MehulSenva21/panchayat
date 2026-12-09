@@ -1,0 +1,266 @@
+// Citizen complaints with acknowledgement, assignment history, action plan, SLA and escalation
+// (Panchayat -> Taluka -> District -> State). The citizen's own text is stored once, in the
+// language they wrote (languageCode); it is not translated.
+
+enum GrievanceStatus {
+  SUBMITTED
+  ACKNOWLEDGED
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+  REJECTED
+  REOPENED
+}
+
+enum GrievancePriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum EscalationLevel {
+  PANCHAYAT
+  TALUKA
+  DISTRICT
+  STATE
+}
+
+enum GrievanceEventType {
+  CREATED
+  ACKNOWLEDGED
+  STATUS_CHANGED
+  ASSIGNED
+  ACTION_PLANNED
+  ACTION_UPDATED
+  COMMENT
+  ESCALATED
+  REOPENED
+  RATED
+}
+
+enum AssignmentEndReason {
+  REASSIGNED
+  ESCALATED
+  RESOLVED
+  CLOSED
+  REJECTED
+}
+
+enum GrievanceActionStatus {
+  PLANNED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+model GrievanceCategory {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  code         String   @unique @db.VarChar(64)
+  /// LocalizedText
+  name         Json
+  /// LocalizedText
+  description  Json?
+  /// Target resolution time in days at Panchayat level.
+  slaDays      Int      @default(7) @db.SmallInt
+  /// null = applies to all states.
+  stateId      String?  @db.Uuid
+  isActive     Boolean  @default(true)
+  displayOrder Int      @default(0)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @db.Timestamptz(3)
+
+  state          State?                   @relation(fields: [stateId], references: [id])
+  issueTemplates GrievanceIssueTemplate[]
+  grievances     Grievance[]
+
+  @@map("grievance_categories")
+}
+
+/// Predefined issues a citizen can pick ("Street light not working").
+model GrievanceIssueTemplate {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  categoryId  String   @db.Uuid
+  code        String   @unique @db.VarChar(64)
+  /// LocalizedText
+  title       Json
+  /// LocalizedText
+  description Json?
+  sortOrder   Int      @default(0)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+
+  category   GrievanceCategory @relation(fields: [categoryId], references: [id])
+  grievances Grievance[]
+
+  /// Target of the composite FK that keeps a grievance's template inside its category.
+  @@unique([id, categoryId])
+  @@index([categoryId, isActive])
+  @@map("grievance_issue_templates")
+}
+
+model Grievance {
+  id                   String            @id @default(uuid(7)) @db.Uuid
+  /// Non-sequential reference given to the citizen, e.g. GJ-2612-7K3M9Q.
+  ticketNumber         String            @unique @db.VarChar(32)
+  gramPanchayatId      String            @db.Uuid
+  villageId            String?           @db.Uuid
+  wardId               String?           @db.Uuid
+  localityId           String?           @db.Uuid
+  citizenId            String            @db.Uuid
+  categoryId           String            @db.Uuid
+  issueTemplateId      String?           @db.Uuid
+  /// Development work the complaint is about, if any.
+  projectId            String?           @db.Uuid
+  subject              String            @db.VarChar(200)
+  description          String            @db.Text
+  /// Language the citizen wrote in.
+  languageCode         String            @default("gu") @db.VarChar(12)
+  status               GrievanceStatus   @default(SUBMITTED)
+  priority             GrievancePriority @default(NORMAL)
+  escalationLevel      EscalationLevel   @default(PANCHAYAT)
+  /// Current assignee, kept in sync with the active grievance_assignments row by trigger.
+  assignedToId         String?           @db.Uuid
+  slaDueAt             DateTime          @db.Timestamptz(3)
+  // --- Acknowledgement ---
+  acknowledgedAt       DateTime?         @db.Timestamptz(3)
+  /// null with acknowledgedAt set = automatic acknowledgement.
+  acknowledgedById     String?           @db.Uuid
+  /// Message shown to the citizen.
+  acknowledgementNote  String?           @db.VarChar(2000)
+  /// Date committed to the citizen at acknowledgement.
+  targetResolutionDate DateTime?         @db.Date
+  // --- Outcome ---
+  resolvedAt           DateTime?         @db.Timestamptz(3)
+  closedAt             DateTime?         @db.Timestamptz(3)
+  resolutionNote       String?           @db.Text
+  citizenRating        Int?              @db.SmallInt
+  citizenFeedback      String?           @db.VarChar(1000)
+  latitude             Decimal?          @db.Decimal(9, 6)
+  longitude            Decimal?          @db.Decimal(9, 6)
+  locationText         String?           @db.VarChar(300)
+  createdAt            DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime          @updatedAt @db.Timestamptz(3)
+  deletedAt            DateTime?         @db.Timestamptz(3)
+
+  gramPanchayat  GramPanchayat           @relation(fields: [gramPanchayatId], references: [id])
+  /// Composite FKs: village / ward / locality / project of the same Panchayat.
+  village        Village?                @relation(fields: [villageId, gramPanchayatId], references: [id, gramPanchayatId])
+  ward           Ward?                   @relation(fields: [wardId, gramPanchayatId], references: [id, gramPanchayatId])
+  locality       Locality?               @relation(fields: [localityId, gramPanchayatId], references: [id, gramPanchayatId])
+  project        Project?                @relation(fields: [projectId, gramPanchayatId], references: [id, gramPanchayatId])
+  citizen        User                    @relation("GrievanceCitizen", fields: [citizenId], references: [id])
+  assignedTo     User?                   @relation("GrievanceAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  acknowledgedBy User?                   @relation("GrievanceAcknowledgedBy", fields: [acknowledgedById], references: [id], onDelete: SetNull)
+  category       GrievanceCategory       @relation(fields: [categoryId], references: [id])
+  /// Composite FK: the template must belong to the chosen category.
+  issueTemplate  GrievanceIssueTemplate? @relation(fields: [issueTemplateId, categoryId], references: [id, categoryId])
+  language       Language                @relation(fields: [languageCode], references: [code])
+  assignments    GrievanceAssignment[]
+  actions        GrievanceAction[]
+  attachments    GrievanceAttachment[]
+  events         GrievanceEvent[]
+
+  @@index([gramPanchayatId, status, createdAt])
+  @@index([citizenId, createdAt])
+  @@index([status, slaDueAt])
+  @@index([assignedToId, status])
+  @@index([projectId])
+  @@map("grievances")
+}
+
+/// Assignment history. Exactly one active row (endedAt IS NULL) per open grievance.
+model GrievanceAssignment {
+  id           String               @id @default(uuid(7)) @db.Uuid
+  grievanceId  String               @db.Uuid
+  assignedToId String               @db.Uuid
+  assignedById String?              @db.Uuid
+  level        EscalationLevel
+  note         String?              @db.VarChar(1000)
+  dueAt        DateTime?            @db.Timestamptz(3)
+  startedAt    DateTime             @default(now()) @db.Timestamptz(3)
+  endedAt      DateTime?            @db.Timestamptz(3)
+  endReason    AssignmentEndReason?
+
+  grievance  Grievance @relation(fields: [grievanceId], references: [id])
+  assignedTo User      @relation("GrievanceAssignmentAssignee", fields: [assignedToId], references: [id])
+  /// null = assigned automatically (routing / SLA escalation job).
+  assignedBy User?     @relation("GrievanceAssignmentAssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+
+  @@unique([grievanceId], map: "grievance_assignments_one_active_key", where: raw("\"endedAt\" IS NULL"))
+  @@index([grievanceId, startedAt])
+  @@index([assignedToId, endedAt])
+  @@map("grievance_assignments")
+}
+
+/// Action plan: ordered steps with owner, target date, status and evidence.
+model GrievanceAction {
+  id                 String                @id @default(uuid(7)) @db.Uuid
+  grievanceId        String                @db.Uuid
+  sequence           Int                   @db.SmallInt
+  description        String                @db.VarChar(2000)
+  /// Language the official wrote the step in.
+  languageCode       String                @default("gu") @db.VarChar(12)
+  responsibleUserId  String?               @db.Uuid
+  /// Free text when the owner is outside the platform (e.g. a line department).
+  responsibleName    String?               @db.VarChar(200)
+  targetDate         DateTime?             @db.Date
+  status             GrievanceActionStatus @default(PLANNED)
+  completedAt        DateTime?             @db.Timestamptz(3)
+  completionNote     String?               @db.VarChar(2000)
+  evidenceFileId     String?               @db.Uuid
+  /// Internal steps are hidden from the citizen.
+  isVisibleToCitizen Boolean               @default(true)
+  createdById        String?               @db.Uuid
+  createdAt          DateTime              @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime              @updatedAt @db.Timestamptz(3)
+
+  grievance   Grievance   @relation(fields: [grievanceId], references: [id])
+  language    Language    @relation(fields: [languageCode], references: [code])
+  responsible User?       @relation("GrievanceActionResponsible", fields: [responsibleUserId], references: [id], onDelete: SetNull)
+  evidence    FileObject? @relation("GrievanceActionEvidence", fields: [evidenceFileId], references: [id], onDelete: SetNull)
+  createdBy   User?       @relation("GrievanceActionCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([grievanceId, sequence])
+  @@index([responsibleUserId, status])
+  @@map("grievance_actions")
+}
+
+model GrievanceAttachment {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  grievanceId  String   @db.Uuid
+  fileId       String   @db.Uuid
+  uploadedById String   @db.Uuid
+  /// Attachments added by officials can be internal (hidden from the citizen).
+  isInternal   Boolean  @default(false)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+
+  grievance  Grievance  @relation(fields: [grievanceId], references: [id])
+  file       FileObject @relation(fields: [fileId], references: [id])
+  uploadedBy User       @relation("GrievanceAttachmentUploadedBy", fields: [uploadedById], references: [id])
+
+  @@index([grievanceId])
+  @@map("grievance_attachments")
+}
+
+/// Append-only timeline (trigger). Internal remarks (isInternal) are never shown to the citizen.
+model GrievanceEvent {
+  id          String             @id @default(uuid(7)) @db.Uuid
+  grievanceId String             @db.Uuid
+  actorId     String?            @db.Uuid
+  type        GrievanceEventType
+  fromStatus  GrievanceStatus?
+  toStatus    GrievanceStatus?
+  note        String?            @db.Text
+  isInternal  Boolean            @default(false)
+  metadata    Json?
+  createdAt   DateTime           @default(now()) @db.Timestamptz(3)
+
+  grievance Grievance @relation(fields: [grievanceId], references: [id])
+  /// RESTRICT because the table is append-only (SET NULL would need an UPDATE).
+  actor     User?     @relation("GrievanceEventActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([grievanceId, createdAt])
+  @@map("grievance_events")
+}

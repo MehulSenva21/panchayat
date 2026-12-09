@@ -1,0 +1,58 @@
+// Digital Gram Panchayat Transparency Platform - database schema v0.5 (CMS review draft)
+//
+// One file per bounded context, mirroring src/modules. Conventions (docs/DATABASE.md):
+//   * Primary keys: UUID v7. Append-only logs use bigserial.
+//   * Tables snake_case plural (@@map); columns camelCase.
+//   * Timestamps timestamptz(3); calendar dates `date`; money numeric(15,2) INR.
+//   * Translatable text: jsonb LocalizedText { "<languageCode>": "<text>" }, validated by
+//     localized_text_is_valid() (shape, NFC) and enforce_registered_languages() (keys).
+//   * Tenant: every Panchayat-owned row has gramPanchayatId with a foreign key. Child rows
+//     that point at other tenant rows use composite foreign keys (id, gramPanchayatId), so a
+//     row can never reference another Panchayat's data.
+//   * Workflow: contentStatus (ContentStatus). Every transition is recorded in verification_records.
+//   * Domain lifecycle (project, meeting, resolution, grievance): `status`.
+//   * Soft delete: deletedAt. Uniqueness that must allow reuse after deletion uses partial indexes.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../../src/generated/prisma"
+  moduleFormat        = "cjs"
+  // Extension-less imports keep the compiled dist/ output loadable (do not remove).
+  importFileExtension = ""
+  previewFeatures     = ["partialIndexes", "postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  extensions = [pg_trgm]
+}
+
+/// Maker-checker workflow for government data. Steps required per content type are set by
+/// workflow_policies. Rejection returns a record to DRAFT (recorded as action REJECTED).
+enum ContentStatus {
+  DRAFT
+  SUBMITTED
+  VERIFIED
+  APPROVED
+  PUBLISHED
+  ARCHIVED
+  /// Finance only (v0.4, D1): official accounting record, immutable. Finance tables allow DRAFT..APPROVED and POSTED;
+  /// content tables may never hold it (CHECK on every contentStatus column).
+  POSTED
+}
+
+/// Level of the administrative hierarchy a role, grant, rule or notice applies to.
+enum ScopeLevel {
+  NATIONAL
+  STATE
+  DISTRICT
+  TALUKA
+  PANCHAYAT
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+  UNDISCLOSED
+}

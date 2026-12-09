@@ -1,0 +1,146 @@
+// Development works with physical progress and geotagged photos
+// (before / in-progress / after completion), modelled on eGramSwaraj progress reporting.
+
+enum ProjectStatus {
+  PROPOSED
+  SANCTIONED
+  IN_PROGRESS
+  COMPLETED
+  ON_HOLD
+  CANCELLED
+}
+
+enum ProjectCategory {
+  ROADS
+  WATER_SUPPLY
+  SANITATION
+  DRAINAGE
+  STREET_LIGHTING
+  BUILDINGS
+  EDUCATION
+  HEALTH
+  AGRICULTURE
+  ENVIRONMENT
+  HOUSING
+  COMMUNITY_ASSETS
+  OTHER
+}
+
+enum PhotoStage {
+  BEFORE
+  IN_PROGRESS
+  AFTER
+}
+
+model Project {
+  id                     String          @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId        String          @db.Uuid
+  villageId              String?         @db.Uuid
+  wardId                 String?         @db.Uuid
+  localityId             String?         @db.Uuid
+  /// Panchayat's own work code (unique per Panchayat among non-deleted projects).
+  workCode               String?         @db.VarChar(64)
+  /// LocalizedText
+  title                  Json
+  /// LocalizedText
+  description            Json?
+  category               ProjectCategory
+  status                 ProjectStatus   @default(PROPOSED)
+  financialYear          String          @db.VarChar(7)
+  fundSourceId           String?         @db.Uuid
+  schemeId               String?         @db.Uuid
+  /// Gram Sabha resolution approving the work.
+  resolutionId           String?         @db.Uuid
+  estimatedCost          Decimal         @db.Decimal(15, 2)
+  sanctionedAmount       Decimal?        @db.Decimal(15, 2)
+  sanctionOrderNumber    String?         @db.VarChar(120)
+  sanctionDate           DateTime?       @db.Date
+  implementingAgency     String?         @db.VarChar(200)
+  contractorName         String?         @db.VarChar(200)
+  startDate              DateTime?       @db.Date
+  expectedCompletionDate DateTime?       @db.Date
+  actualCompletionDate   DateTime?       @db.Date
+  /// Latest physical progress 0-100 (history in project_progress_updates).
+  physicalProgress       Int             @default(0) @db.SmallInt
+  latitude               Decimal?        @db.Decimal(9, 6)
+  longitude              Decimal?        @db.Decimal(9, 6)
+  /// LocalizedText
+  locationText           Json?
+  contentStatus          ContentStatus   @default(DRAFT)
+  publishedAt            DateTime?       @db.Timestamptz(3)
+  createdById            String?         @db.Uuid
+  createdAt              DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime        @updatedAt @db.Timestamptz(3)
+  deletedAt              DateTime?       @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat @relation(fields: [gramPanchayatId], references: [id])
+  /// Composite FKs: village / ward / locality / resolution of the same Panchayat.
+  village       Village?      @relation(fields: [villageId, gramPanchayatId], references: [id, gramPanchayatId])
+  ward          Ward?         @relation(fields: [wardId, gramPanchayatId], references: [id, gramPanchayatId])
+  locality      Locality?     @relation(fields: [localityId, gramPanchayatId], references: [id, gramPanchayatId])
+  resolution    Resolution?   @relation(fields: [resolutionId, gramPanchayatId], references: [id, gramPanchayatId])
+  fundSource    FundSource?   @relation(fields: [fundSourceId], references: [id], onDelete: SetNull)
+  scheme        Scheme?       @relation(fields: [schemeId], references: [id], onDelete: SetNull)
+  createdBy     User?         @relation("ProjectCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  updates    ProjectProgressUpdate[]
+  photos     ProjectPhoto[]
+  expenses   Expense[]
+  grievances Grievance[]
+  banners    Banner[]                @relation("BannerLinkProject")
+
+  @@unique([id, gramPanchayatId])
+  @@unique([gramPanchayatId, workCode], map: "projects_work_code_key", where: raw("\"workCode\" IS NOT NULL AND \"deletedAt\" IS NULL"))
+  @@index([gramPanchayatId, contentStatus, status])
+  @@index([gramPanchayatId, financialYear])
+  @@map("projects")
+}
+
+/// Physical progress report; goes through the workflow before it is public.
+model ProjectProgressUpdate {
+  id               String         @id @default(uuid(7)) @db.Uuid
+  projectId        String         @db.Uuid
+  physicalProgress Int            @db.SmallInt
+  status           ProjectStatus?
+  /// LocalizedText
+  note             Json?
+  contentStatus    ContentStatus  @default(DRAFT)
+  reportedById     String?        @db.Uuid
+  reportedAt       DateTime       @default(now()) @db.Timestamptz(3)
+
+  project    Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  reportedBy User?          @relation("ProjectUpdateReportedBy", fields: [reportedById], references: [id], onDelete: SetNull)
+  photos     ProjectPhoto[]
+
+  @@unique([id, projectId])
+  @@index([projectId, reportedAt])
+  @@map("project_progress_updates")
+}
+
+model ProjectPhoto {
+  id               String        @id @default(uuid(7)) @db.Uuid
+  projectId        String        @db.Uuid
+  /// The progress report this photo supports (optional).
+  progressUpdateId String?       @db.Uuid
+  stage            PhotoStage
+  fileId           String        @db.Uuid
+  /// LocalizedText
+  caption          Json?
+  latitude         Decimal?      @db.Decimal(9, 6)
+  longitude        Decimal?      @db.Decimal(9, 6)
+  takenAt          DateTime?     @db.Timestamptz(3)
+  /// Photos are moderated before appearing publicly.
+  contentStatus    ContentStatus @default(DRAFT)
+  uploadedById     String?       @db.Uuid
+  displayOrder     Int           @default(0)
+  createdAt        DateTime      @default(now()) @db.Timestamptz(3)
+
+  project        Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  /// Composite FK: the progress update must belong to the same project.
+  progressUpdate ProjectProgressUpdate? @relation(fields: [progressUpdateId, projectId], references: [id, projectId])
+  file           FileObject             @relation(fields: [fileId], references: [id])
+  uploadedBy     User?                  @relation("ProjectPhotoUploadedBy", fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  @@index([projectId, stage])
+  @@map("project_photos")
+}

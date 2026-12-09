@@ -1,0 +1,70 @@
+// Government-data verification workflow (G4).
+//   DRAFT -> SUBMITTED -> [VERIFIED] -> APPROVED -> PUBLISHED -> (ARCHIVED, non-financial only)
+//   Rejection at any review step -> DRAFT. Which steps are required is set per content type
+//   (and per state) by workflow_policies; defaults live in code.
+// Every transition writes an append-only verification_records row with a hash of the record
+// as approved. A DB trigger refuses APPROVED by the same user who SUBMITTED (separation of duties).
+
+enum VerificationAction {
+  SUBMITTED
+  VERIFIED
+  APPROVED
+  REJECTED
+  PUBLISHED
+  UNPUBLISHED
+  WITHDRAWN
+  /// Finance (v0.4, D1): APPROVED -> POSTED.
+  POSTED
+}
+
+/// Required workflow steps for a content type. Lookup: state policy > platform policy > code default.
+model WorkflowPolicy {
+  id                    String      @id @default(uuid(7)) @db.Uuid
+  contentType           String      @db.VarChar(48)
+  stateId               String?     @db.Uuid
+  /// Maker-checker: a different user must approve before publishing.
+  requireApproval       Boolean     @default(true)
+  /// Additional verification by TALUKA / DISTRICT / STATE before approval (null = none).
+  verificationLevel     ScopeLevel?
+  /// Publish automatically once APPROVED.
+  autoPublishOnApproval Boolean     @default(false)
+  updatedById           String?     @db.Uuid
+  createdAt             DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime    @updatedAt @db.Timestamptz(3)
+
+  state     State? @relation(fields: [stateId], references: [id])
+  updatedBy User?  @relation("WorkflowPolicyUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@unique([contentType], map: "workflow_policies_platform_key", where: raw("\"stateId\" IS NULL"))
+  @@unique([contentType, stateId], map: "workflow_policies_state_key", where: raw("\"stateId\" IS NOT NULL"))
+  @@map("workflow_policies")
+}
+
+/// Append-only history of every workflow transition (UPDATE/DELETE/TRUNCATE blocked by trigger).
+/// Public APIs show "Verified by Taluka Development Office on <date>" from these rows.
+model VerificationRecord {
+  id              BigInt             @id @default(autoincrement())
+  entityType      String             @db.VarChar(48)
+  entityId        String             @db.Uuid
+  gramPanchayatId String?            @db.Uuid
+  action          VerificationAction
+  fromStatus      ContentStatus
+  toStatus        ContentStatus
+  actorId         String             @db.Uuid
+  /// Role and scope the actor used for this step (roles can change later).
+  actorRole       Role
+  actorScopeLevel ScopeLevel
+  comment         String?            @db.VarChar(2000)
+  /// SHA-256 of the canonical JSON of the record at this step: proves what was approved.
+  snapshotHash    String             @db.VarChar(64)
+  requestId       String?            @db.VarChar(64)
+  createdAt       DateTime           @default(now()) @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat? @relation(fields: [gramPanchayatId], references: [id], onDelete: Restrict)
+  actor         User           @relation("VerificationRecordActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([entityType, entityId, createdAt])
+  @@index([gramPanchayatId, createdAt])
+  @@index([actorId, createdAt])
+  @@map("verification_records")
+}

@@ -1,0 +1,5 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "display": "Shared package",
+  "extends": "../../../tsconfig.base.json"
+}

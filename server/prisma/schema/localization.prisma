@@ -1,0 +1,193 @@
+// Field-level multilingual content: language registry, translation rules, translated labels
+// for stored codes, completeness cache, translation history and the cross-language search index.
+// Adding a language (e.g. Hindi) is data only: rows in languages / state_languages / localization_rules.
+
+enum TextDirection {
+  LTR
+  RTL
+}
+
+enum TranslationRequirement {
+  REQUIRED
+  OPTIONAL
+  HIDDEN
+}
+
+enum TranslationSource {
+  MANUAL
+  IMPORT
+  /// Reserved for machine suggestions; never published without human review.
+  MACHINE_SUGGESTED
+}
+
+/// Language registry. Keys of every LocalizedText value must exist here (DB trigger).
+model Language {
+  /// BCP 47 primary tag: "en", "gu"; later "hi", "mr".
+  code         String        @id @db.VarChar(12)
+  nameEn       String        @db.VarChar(64)
+  /// Name in the language itself, e.g. "ગુજરાતી".
+  nativeName   String        @db.VarChar(64)
+  /// ISO 15924 script code: "Latn", "Gujr", "Deva".
+  script       String        @db.VarChar(4)
+  direction    TextDirection @default(LTR)
+  /// ICU collation for sorting, e.g. "gu-x-icu".
+  icuCollation String?       @db.VarChar(32)
+  /// Accepted for new content and offered in admin forms.
+  isEnabled    Boolean       @default(false)
+  sortOrder    Int           @default(0)
+  createdAt    DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime      @updatedAt @db.Timestamptz(3)
+
+  stateLanguages       StateLanguage[]
+  statesDefault        State[]               @relation("StateDefaultLanguage")
+  localizationRules    LocalizationRule[]
+  translationStatuses  TranslationStatus[]
+  translationRevisions TranslationRevision[]
+  searchEntries        SearchEntry[]
+  usersPreferring      User[]
+  deviceTokens         DeviceToken[]
+  grievances           Grievance[]
+  grievanceActions     GrievanceAction[]
+
+  @@map("languages")
+}
+
+/// Languages used in a state, in fallback order (Gujarat: gu = 1, en = 2).
+model StateLanguage {
+  stateId       String   @db.Uuid
+  languageCode  String   @db.VarChar(12)
+  fallbackOrder Int      @db.SmallInt
+  isDefault     Boolean  @default(false)
+  createdAt     DateTime @default(now()) @db.Timestamptz(3)
+
+  state    State    @relation(fields: [stateId], references: [id])
+  language Language @relation(fields: [languageCode], references: [code])
+
+  @@id([stateId, languageCode])
+  @@unique([stateId, fallbackOrder])
+  /// At most one default language per state.
+  @@unique([stateId], map: "state_languages_one_default_key", where: raw("\"isDefault\""))
+  @@map("state_languages")
+}
+
+/// Overrides the code default requirement for one (content type, field, language).
+/// Lookup order: state rule > platform rule (stateId NULL) > code default.
+/// SUPER_ADMIN manages platform rules; STATE_ADMIN manages rules of their own state.
+model LocalizationRule {
+  id           String                 @id @default(uuid(7)) @db.Uuid
+  contentType  String                 @db.VarChar(48)
+  fieldKey     String                 @db.VarChar(48)
+  languageCode String                 @db.VarChar(12)
+  stateId      String?                @db.Uuid
+  requirement  TranslationRequirement
+  updatedById  String?                @db.Uuid
+  createdAt    DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime               @updatedAt @db.Timestamptz(3)
+
+  language  Language @relation(fields: [languageCode], references: [code])
+  state     State?   @relation(fields: [stateId], references: [id])
+  updatedBy User?    @relation("LocalizationRuleUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@unique([contentType, fieldKey, languageCode], map: "localization_rules_platform_key", where: raw("\"stateId\" IS NULL"))
+  @@unique([contentType, fieldKey, languageCode, stateId], map: "localization_rules_state_key", where: raw("\"stateId\" IS NOT NULL"))
+  @@map("localization_rules")
+}
+
+/// Translated display labels for stored codes, e.g. ProjectStatus.IN_PROGRESS -> "પ્રગતિમાં".
+model OptionLabel {
+  enumName    String   @db.VarChar(64)
+  value       String   @db.VarChar(64)
+  /// LocalizedText
+  label       Json
+  /// LocalizedText
+  description Json?
+  sortOrder   Int      @default(0)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+
+  @@id([enumName, value])
+  @@map("option_labels")
+}
+
+/// Completeness cache per record per language, for "missing translations" dashboards.
+/// Recomputed on every write; the publish check always recomputes and never trusts this cache.
+model TranslationStatus {
+  entityType      String   @db.VarChar(48)
+  entityId        String   @db.Uuid
+  languageCode    String   @db.VarChar(12)
+  gramPanchayatId String?  @db.Uuid
+  stateId         String?  @db.Uuid
+  missingRequired String[] @default([])
+  missingOptional String[] @default([])
+  /// Fields whose source text changed after this translation was last edited.
+  staleFields     String[] @default([])
+  isComplete      Boolean
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  language      Language       @relation(fields: [languageCode], references: [code])
+  gramPanchayat GramPanchayat? @relation(fields: [gramPanchayatId], references: [id])
+  state         State?         @relation(fields: [stateId], references: [id])
+
+  @@id([entityType, entityId, languageCode])
+  @@index([gramPanchayatId, languageCode, isComplete])
+  @@index([stateId, languageCode, isComplete])
+  @@map("translation_status")
+}
+
+/// Append-only history of every translation change (one row per field per language).
+/// UPDATE / DELETE / TRUNCATE are blocked by trigger, so referencing FKs use RESTRICT.
+model TranslationRevision {
+  id              BigInt            @id @default(autoincrement())
+  entityType      String            @db.VarChar(48)
+  entityId        String            @db.Uuid
+  fieldKey        String            @db.VarChar(48)
+  languageCode    String            @db.VarChar(12)
+  gramPanchayatId String?           @db.Uuid
+  previousValue   String?           @db.Text
+  newValue        String?           @db.Text
+  source          TranslationSource @default(MANUAL)
+  changedById     String?           @db.Uuid
+  requestId       String?           @db.VarChar(64)
+  createdAt       DateTime          @default(now()) @db.Timestamptz(3)
+
+  language      Language       @relation(fields: [languageCode], references: [code], onDelete: Restrict)
+  gramPanchayat GramPanchayat? @relation(fields: [gramPanchayatId], references: [id], onDelete: Restrict)
+  changedBy     User?          @relation("TranslationRevisionChangedBy", fields: [changedById], references: [id], onDelete: Restrict)
+
+  @@index([entityType, entityId, fieldKey, languageCode, createdAt])
+  @@index([changedById, createdAt])
+  @@map("translation_revisions")
+}
+
+/// One search row per (record, language) across all content types. title/body are written by
+/// the indexer in the same transaction as the content; searchVector is set by a DB trigger
+/// (to_tsvector('simple', ...), language-neutral: verified for Gujarati).
+model SearchEntry {
+  id              String                   @id @default(uuid(7)) @db.Uuid
+  entityType      String                   @db.VarChar(48)
+  entityId        String                   @db.Uuid
+  languageCode    String                   @db.VarChar(12)
+  stateId         String?                  @db.Uuid
+  districtId      String?                  @db.Uuid
+  talukaId        String?                  @db.Uuid
+  gramPanchayatId String?                  @db.Uuid
+  title           String                   @db.Text
+  body            String                   @default("") @db.Text
+  searchVector    Unsupported("tsvector")?
+  isPublic        Boolean                  @default(false)
+  publishedAt     DateTime?                @db.Timestamptz(3)
+  updatedAt       DateTime                 @updatedAt @db.Timestamptz(3)
+
+  language      Language       @relation(fields: [languageCode], references: [code])
+  state         State?         @relation(fields: [stateId], references: [id])
+  district      District?      @relation(fields: [districtId], references: [id])
+  taluka        Taluka?        @relation(fields: [talukaId], references: [id])
+  gramPanchayat GramPanchayat? @relation(fields: [gramPanchayatId], references: [id])
+
+  @@unique([entityType, entityId, languageCode])
+  @@index([gramPanchayatId, isPublic, entityType])
+  @@index([stateId, isPublic, entityType])
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin, map: "search_entries_title_trgm_idx")
+  @@index([body(ops: raw("gin_trgm_ops"))], type: Gin, map: "search_entries_body_trgm_idx")
+  @@index([searchVector], type: Gin, map: "search_entries_vector_idx")
+  @@map("search_entries")
+}

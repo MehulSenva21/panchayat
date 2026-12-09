@@ -1,0 +1,346 @@
+// Users, roles, explicit permission grants, sessions, devices and consent.
+// Every user is a citizen. Officials additionally hold scoped role assignments.
+// Role -> permission mapping is configurable data (permissions + role_permissions, platform
+// defaults with per-state overrides); permission_grants add explicit, audited, scoped extra
+// permissions for one person (e.g. letting a Panchayat official manage a state rule).
+// OTP challenges live in Redis, never in the database.
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  /// Anonymised on erasure request (DPDP Act): personal fields cleared, row kept for integrity.
+  DELETED
+}
+
+/// Platform roles. Designations (SARPANCH, UP_SARPANCH, TALATI ...) never imply administration;
+/// PANCHAYAT_ADMIN is a separate role assigned explicitly.
+enum Role {
+  SUPER_ADMIN
+  STATE_ADMIN
+  /// District Development Officer (DDO) or delegate.
+  DISTRICT_ADMIN
+  /// Taluka Development Officer (TDO) or delegate.
+  TALUKA_ADMIN
+  SARPANCH
+  UP_SARPANCH
+  /// Talati-cum-Mantri (Panchayat secretary).
+  TALATI
+  WARD_MEMBER
+  /// Data entry operator / VCE: creates and submits drafts, cannot approve or publish.
+  OPERATOR
+  /// Administrator of one Panchayat (users, content, translations, media of that Panchayat).
+  /// Assigned explicitly by a higher-level administrator; never implied by SARPANCH,
+  /// UP_SARPANCH or TALATI, which are official designations with their own, narrower rights.
+  PANCHAYAT_ADMIN
+  /// Prepares financial records (allocations, releases, receipts, expenses); state or Panchayat scope.
+  FINANCE_MANAGER
+  /// Prepares public content, translations and media; state or Panchayat scope.
+  CONTENT_MANAGER
+  /// Officer of a government department (role_assignments.departmentId); handles complaints and
+  /// queries routed to that department within the assigned scope.
+  DEPARTMENT_OFFICER
+  /// Read-only oversight of finance, complaints, reports and the audit trail; any scope below national.
+  AUDITOR
+  /// Implicit role of every registered citizen. Never stored in role_assignments (DB CHECK); exists
+  /// so citizen permissions are configurable in role_permissions like any other role.
+  VILLAGER
+}
+
+/// Catalogue of permission keys checked by the API (e.g. "finance.publish"). Seeded by migrations;
+/// new keys arrive with the code that checks them.
+model Permission {
+  /// "<area>.<action>", lower case (DB CHECK).
+  key              String   @id @db.VarChar(96)
+  /// LocalizedText
+  description      Json
+  /// Administrative permissions (managing users, roles, languages, policies) can only be given to
+  /// administrator roles in role_permissions (DB trigger) — never to designations.
+  isAdministrative Boolean  @default(false)
+  /// Read-only permissions; the only kind AUDITOR may hold (DB trigger).
+  isReadOnly       Boolean  @default(false)
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime @updatedAt @db.Timestamptz(3)
+
+  rolePermissions RolePermission[]
+  grants          PermissionGrant[]
+
+  @@map("permissions")
+}
+
+enum PermissionEffect {
+  GRANT
+  /// Only in state rows: removes a platform default for that state.
+  REVOKE
+}
+
+/// Configurable role → permission matrix. Platform defaults (stateId NULL, SUPER_ADMIN) and per-state
+/// overrides (STATE_ADMIN). Effective permissions of a role in a state = platform GRANTs, minus that
+/// state's REVOKEs, plus that state's GRANTs. The scope in which a permission applies always comes
+/// from the user's role assignment. Every change is written to audit_logs by a DB trigger.
+model RolePermission {
+  id            String           @id @default(uuid(7)) @db.Uuid
+  role          Role
+  permissionKey String           @db.VarChar(96)
+  stateId       String?          @db.Uuid
+  effect        PermissionEffect @default(GRANT)
+  updatedById   String?          @db.Uuid
+  createdAt     DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime         @updatedAt @db.Timestamptz(3)
+
+  permission Permission @relation(fields: [permissionKey], references: [key], onDelete: Restrict)
+  state      State?     @relation(fields: [stateId], references: [id], onDelete: Restrict)
+  updatedBy  User?      @relation("RolePermissionUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@unique([role, permissionKey], map: "role_permissions_platform_key", where: raw("\"stateId\" IS NULL"))
+  @@unique([role, permissionKey, stateId], map: "role_permissions_state_key", where: raw("\"stateId\" IS NOT NULL"))
+  @@index([stateId])
+  @@map("role_permissions")
+}
+
+enum DevicePlatform {
+  ANDROID
+  IOS
+  WEB
+}
+
+enum ConsentPurpose {
+  TERMS_OF_SERVICE
+  PRIVACY_POLICY
+  PUSH_NOTIFICATIONS
+}
+
+model User {
+  id                    String     @id @default(uuid(7)) @db.Uuid
+  /// E.164, e.g. +919876543210. On erasure replaced by the tombstone "erased:<id without dashes>"
+  /// (DB CHECK), which frees the number for a new registration.
+  phone                 String     @unique @db.VarChar(40)
+  phoneVerifiedAt       DateTime?  @db.Timestamptz(3)
+  fullName              String?    @db.VarChar(150)
+  email                 String?    @db.VarChar(254)
+  gender                Gender?
+  preferredLanguageCode String     @default("gu") @db.VarChar(12)
+  homePanchayatId       String?    @db.Uuid
+  homeVillageId         String?    @db.Uuid
+  /// Home ward: used for ward-level notifications and complaints.
+  homeWardId            String?    @db.Uuid
+  homeLocalityId        String?    @db.Uuid
+  status                UserStatus @default(ACTIVE)
+  lastLoginAt           DateTime?  @db.Timestamptz(3)
+  createdAt             DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime   @updatedAt @db.Timestamptz(3)
+  deletedAt             DateTime?  @db.Timestamptz(3)
+
+  preferredLanguage Language       @relation(fields: [preferredLanguageCode], references: [code])
+  homePanchayat     GramPanchayat? @relation(fields: [homePanchayatId], references: [id])
+  /// Composite FKs: home village / locality must belong to the home Panchayat.
+  homeVillage       Village?       @relation(fields: [homeVillageId, homePanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  homeWard          Ward?          @relation(fields: [homeWardId, homePanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  homeLocality      Locality?      @relation(fields: [homeLocalityId, homePanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+
+  // --- identity ---
+  roleAssignments        RoleAssignment[]           @relation("RoleAssignmentUser")
+  roleAssignmentsGranted RoleAssignment[]           @relation("RoleAssignmentGrantedBy")
+  roleAssignmentsRevoked RoleAssignment[]           @relation("RoleAssignmentRevokedBy")
+  permissionGrants       PermissionGrant[]          @relation("PermissionGrantUser")
+  permissionsGranted     PermissionGrant[]          @relation("PermissionGrantGrantedBy")
+  permissionsRevoked     PermissionGrant[]          @relation("PermissionGrantRevokedBy")
+  sessions               Session[]
+  devices                DeviceToken[]
+  consents               Consent[]
+  notifications          Notification[]
+  notificationSettings   NotificationSettings?
+  notificationPrefs      NotificationPreference[]
+  notificationSubs       NotificationSubscription[]
+  broadcastsTargeted     NotificationBroadcast[]    @relation("BroadcastTargetUser")
+  broadcastsCreated      NotificationBroadcast[]    @relation("BroadcastCreatedBy")
+  rolePermissionsUpdated RolePermission[]           @relation("RolePermissionUpdatedBy")
+
+  // --- actor references (who created / changed / verified what) ---
+  functionaryProfiles      PanchayatFunctionary[]
+  filesUploaded            FileObject[]                 @relation("FileUploadedBy")
+  fileScanEvents           FileScanEvent[]              @relation("FileScanEventActor")
+  departmentChanges        DepartmentReclassification[] @relation("DepartmentReclassificationActor")
+  mediaAssetsCreated       MediaAsset[]                 @relation("MediaAssetCreatedBy")
+  albumsCreated            Album[]                      @relation("AlbumCreatedBy")
+  eventsCreated            Event[]                      @relation("EventCreatedBy")
+  bannersCreated           Banner[]                     @relation("BannerCreatedBy")
+  localizationRulesUpdated LocalizationRule[]           @relation("LocalizationRuleUpdatedBy")
+  translationRevisions     TranslationRevision[]        @relation("TranslationRevisionChangedBy")
+  workflowPoliciesUpdated  WorkflowPolicy[]             @relation("WorkflowPolicyUpdatedBy")
+  verificationRecords      VerificationRecord[]         @relation("VerificationRecordActor")
+  grievances               Grievance[]                  @relation("GrievanceCitizen")
+  grievancesAssigned       Grievance[]                  @relation("GrievanceAssignee")
+  grievancesAcknowledged   Grievance[]                  @relation("GrievanceAcknowledgedBy")
+  grievanceAssignmentsTo   GrievanceAssignment[]        @relation("GrievanceAssignmentAssignee")
+  grievanceAssignmentsBy   GrievanceAssignment[]        @relation("GrievanceAssignmentAssignedBy")
+  grievanceActionsOwned    GrievanceAction[]            @relation("GrievanceActionResponsible")
+  grievanceActionsCreated  GrievanceAction[]            @relation("GrievanceActionCreatedBy")
+  grievanceAttachments     GrievanceAttachment[]        @relation("GrievanceAttachmentUploadedBy")
+  grievanceEvents          GrievanceEvent[]             @relation("GrievanceEventActor")
+  schemesCreated           Scheme[]                     @relation("SchemeCreatedBy")
+  documentsCreated         Document[]                   @relation("DocumentCreatedBy")
+  documentFilesUploaded    DocumentFile[]               @relation("DocumentFileUploadedBy")
+  announcementsCreated     Announcement[]               @relation("AnnouncementCreatedBy")
+  budgetsCreated           Budget[]                     @relation("BudgetCreatedBy")
+  fundAllocationsCreated   FundAllocation[]             @relation("FundAllocationCreatedBy")
+  fundReleasesCreated      FundRelease[]                @relation("FundReleaseCreatedBy")
+  revenueReceiptsCreated   RevenueReceipt[]             @relation("RevenueReceiptCreatedBy")
+  expensesCreated          Expense[]                    @relation("ExpenseCreatedBy")
+  projectsCreated          Project[]                    @relation("ProjectCreatedBy")
+  projectUpdatesReported   ProjectProgressUpdate[]      @relation("ProjectUpdateReportedBy")
+  projectPhotosUploaded    ProjectPhoto[]               @relation("ProjectPhotoUploadedBy")
+  meetingsCreated          GramSabhaMeeting[]           @relation("MeetingCreatedBy")
+  resolutionsCreated       Resolution[]                 @relation("ResolutionCreatedBy")
+
+  @@index([homePanchayatId])
+  @@index([homeVillageId])
+  @@index([homeWardId])
+  @@index([homeLocalityId])
+  @@map("users")
+}
+
+/// A role held by a user, scoped to one node of the hierarchy.
+/// CHECK: exactly the id matching scopeLevel is set.
+model RoleAssignment {
+  id              String     @id @default(uuid(7)) @db.Uuid
+  userId          String     @db.Uuid
+  role            Role
+  scopeLevel      ScopeLevel
+  stateId         String?    @db.Uuid
+  districtId      String?    @db.Uuid
+  talukaId        String?    @db.Uuid
+  gramPanchayatId String?    @db.Uuid
+  /// "<scopeLevel>:<scope id>" or "NATIONAL:ALL". Enforced by CHECK to match the scope columns;
+  /// exists because unique indexes treat NULLs as distinct.
+  scopeKey        String     @db.VarChar(64)
+  /// Required for DEPARTMENT_OFFICER, not allowed for other roles (DB CHECK).
+  departmentId    String?    @db.Uuid
+  grantedById     String?    @db.Uuid
+  createdAt       DateTime   @default(now()) @db.Timestamptz(3)
+  revokedAt       DateTime?  @db.Timestamptz(3)
+  revokedById     String?    @db.Uuid
+  revokeReason    String?    @db.VarChar(300)
+
+  user          User           @relation("RoleAssignmentUser", fields: [userId], references: [id])
+  grantedBy     User?          @relation("RoleAssignmentGrantedBy", fields: [grantedById], references: [id], onDelete: SetNull)
+  revokedBy     User?          @relation("RoleAssignmentRevokedBy", fields: [revokedById], references: [id], onDelete: SetNull)
+  state         State?         @relation(fields: [stateId], references: [id])
+  district      District?      @relation(fields: [districtId], references: [id])
+  taluka        Taluka?        @relation(fields: [talukaId], references: [id])
+  gramPanchayat GramPanchayat? @relation(fields: [gramPanchayatId], references: [id])
+  department    Department?    @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+
+  /// No duplicate active assignment of the same role at the same scope.
+  @@unique([userId, role, scopeKey], map: "role_assignments_active_key", where: raw("\"revokedAt\" IS NULL"))
+  @@index([userId, revokedAt])
+  @@index([gramPanchayatId])
+  @@index([talukaId])
+  @@index([districtId])
+  @@index([stateId])
+  @@map("role_assignments")
+}
+
+/// Explicit extra permission for one user at one scope (beyond their roles), e.g.
+/// "localization.rules.manage" at STATE scope. Time-limited and audited.
+/// CHECK: exactly the id matching scopeLevel is set.
+model PermissionGrant {
+  id              String     @id @default(uuid(7)) @db.Uuid
+  userId          String     @db.Uuid
+  /// Key from the permissions catalogue.
+  permission      String     @db.VarChar(96)
+  scopeLevel      ScopeLevel
+  stateId         String?    @db.Uuid
+  districtId      String?    @db.Uuid
+  talukaId        String?    @db.Uuid
+  gramPanchayatId String?    @db.Uuid
+  reason          String     @db.VarChar(500)
+  grantedById     String     @db.Uuid
+  expiresAt       DateTime?  @db.Timestamptz(3)
+  createdAt       DateTime   @default(now()) @db.Timestamptz(3)
+  revokedAt       DateTime?  @db.Timestamptz(3)
+  revokedById     String?    @db.Uuid
+
+  permissionRef Permission     @relation(fields: [permission], references: [key], onDelete: Restrict)
+  user          User           @relation("PermissionGrantUser", fields: [userId], references: [id])
+  grantedBy     User           @relation("PermissionGrantGrantedBy", fields: [grantedById], references: [id])
+  revokedBy     User?          @relation("PermissionGrantRevokedBy", fields: [revokedById], references: [id], onDelete: SetNull)
+  state         State?         @relation(fields: [stateId], references: [id])
+  district      District?      @relation(fields: [districtId], references: [id])
+  taluka        Taluka?        @relation(fields: [talukaId], references: [id])
+  gramPanchayat GramPanchayat? @relation(fields: [gramPanchayatId], references: [id])
+
+  @@index([userId, revokedAt])
+  @@index([permission])
+  @@map("permission_grants")
+}
+
+/// Refresh-token session with rotation and reuse detection (token family).
+model Session {
+  id               String          @id @default(uuid(7)) @db.Uuid
+  userId           String          @db.Uuid
+  familyId         String          @db.Uuid
+  /// SHA-256 of the opaque refresh token; the raw token is never stored.
+  refreshTokenHash String          @unique @db.VarChar(64)
+  deviceId         String?         @db.VarChar(128)
+  platform         DevicePlatform?
+  userAgent        String?         @db.VarChar(512)
+  ipAddress        String?         @db.VarChar(64)
+  expiresAt        DateTime        @db.Timestamptz(3)
+  lastUsedAt       DateTime?       @db.Timestamptz(3)
+  rotatedAt        DateTime?       @db.Timestamptz(3)
+  revokedAt        DateTime?       @db.Timestamptz(3)
+  revokedReason    String?         @db.VarChar(64)
+  createdAt        DateTime        @default(now()) @db.Timestamptz(3)
+
+  user         User          @relation(fields: [userId], references: [id])
+  deviceTokens DeviceToken[]
+
+  @@index([userId, revokedAt])
+  @@index([familyId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+/// FCM registration token. Linked to the session that registered it, so logout removes it.
+model DeviceToken {
+  id            String         @id @default(uuid(7)) @db.Uuid
+  userId        String         @db.Uuid
+  sessionId     String?        @db.Uuid
+  token         String         @unique @db.VarChar(512)
+  platform      DevicePlatform
+  appVersion    String?        @db.VarChar(32)
+  languageCode  String         @default("gu") @db.VarChar(12)
+  /// Per-device opt-out (the user can silence one device and keep another).
+  pushEnabled   Boolean        @default(true)
+  /// Set when FCM reports the token invalid / unregistered; such tokens are never used again.
+  invalidatedAt DateTime?      @db.Timestamptz(3)
+  lastErrorCode String?        @db.VarChar(64)
+  createdAt     DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime       @updatedAt @db.Timestamptz(3)
+  lastSeenAt    DateTime       @default(now()) @db.Timestamptz(3)
+
+  user       User                   @relation(fields: [userId], references: [id])
+  session    Session?               @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  language   Language               @relation(fields: [languageCode], references: [code])
+  deliveries NotificationDelivery[]
+
+  @@index([userId])
+  @@index([sessionId])
+  @@map("device_tokens")
+}
+
+/// Consent ledger (DPDP Act 2023). Append-only (trigger): withdrawal = new row with granted = false.
+model Consent {
+  id        String         @id @default(uuid(7)) @db.Uuid
+  userId    String         @db.Uuid
+  purpose   ConsentPurpose
+  version   String         @db.VarChar(32)
+  granted   Boolean
+  ipAddress String?        @db.VarChar(64)
+  createdAt DateTime       @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, purpose, createdAt])
+  @@map("consents")
+}

@@ -1,0 +1,26 @@
+{
+  "name": "@gp/session",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Server-side session layer (BFF) of the web apps: sealed HttpOnly token cookies, single-flight refresh, Origin-checked session endpoints. Never import from client code.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "node --import @gp/config/test/register --test 'src/**/*.test.ts'"
+  },
+  "dependencies": {
+    "@gp/api-client": "*",
+    "@gp/types": "*",
+    "@gp/validation": "*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@gp/config": "*"
+  }
+}

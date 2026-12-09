@@ -1,0 +1,88 @@
+// Upload metadata. Bytes live in object storage (local disk in dev, S3-compatible in prod).
+
+enum FileVisibility {
+  /// Served on public APIs once the owning record is published.
+  PUBLIC
+  /// Only through short-lived signed URLs to authorised users (e.g. grievance attachments).
+  PRIVATE
+}
+
+enum FileScanStatus {
+  /// Not yet scanned (all files on upload, and every file that existed before v0.2).
+  PENDING_SCAN
+  /// Passed the configured security checks; the only status that may ever be served publicly.
+  CLEAN
+  /// Malware or policy violation found. Never served; forced PRIVATE (DB CHECK).
+  QUARANTINED
+  /// Scanner error; retried by the worker. Not served.
+  SCAN_FAILED
+}
+
+/// Append-only scan history. One row per status change, written by a DB trigger; the
+/// scanner identifies itself with SET LOCAL app.scan_engine / app.scan_detail.
+model FileScanEvent {
+  id         BigInt          @id @default(autoincrement())
+  fileId     String          @db.Uuid
+  fromStatus FileScanStatus?
+  toStatus   FileScanStatus
+  engine     String?         @db.VarChar(64)
+  detail     String?         @db.VarChar(500)
+  actorId    String?         @db.Uuid
+  createdAt  DateTime        @default(now()) @db.Timestamptz(3)
+
+  file  FileObject @relation(fields: [fileId], references: [id], onDelete: Restrict)
+  actor User?      @relation("FileScanEventActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([fileId, createdAt])
+  @@map("file_scan_events")
+}
+
+model FileObject {
+  id              String         @id @default(uuid(7)) @db.Uuid
+  storageKey      String         @unique @db.VarChar(512)
+  originalName    String         @db.VarChar(255)
+  mimeType        String         @db.VarChar(127)
+  sizeBytes       Int
+  sha256          String         @db.VarChar(64)
+  visibility      FileVisibility @default(PRIVATE)
+  /// Files are only served once CLEAN; public content using a file can only be published
+  /// when it is CLEAN (DB triggers on media assets and project photos).
+  scanStatus      FileScanStatus @default(PENDING_SCAN)
+  scannedAt       DateTime?      @db.Timestamptz(3)
+  gramPanchayatId String?        @db.Uuid
+  uploadedById    String?        @db.Uuid
+  /// Extracted metadata, e.g. { width, height, latitude, longitude, takenAt }.
+  metadata        Json?
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  deletedAt       DateTime?      @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat? @relation("FileOwnerPanchayat", fields: [gramPanchayatId], references: [id])
+  uploadedBy    User?          @relation("FileUploadedBy", fields: [uploadedById], references: [id], onDelete: SetNull)
+
+  // Back-references (all ON DELETE RESTRICT or SET NULL; files are soft-deleted).
+  panchayatCovers      GramPanchayat[]             @relation("GramPanchayatCoverPhoto")
+  functionaryPhotos    PanchayatFunctionary[]      @relation("FunctionaryPhoto")
+  grievanceAttachments GrievanceAttachment[]
+  grievanceEvidence    GrievanceAction[]           @relation("GrievanceActionEvidence")
+  documentFiles        DocumentFile[]
+  announcements        Announcement[]              @relation("AnnouncementAttachment")
+  noticeAttachments    AnnouncementAttachment[]    @relation("AnnouncementAttachmentFile")
+  fundAllocationDocs   FundAllocation[]            @relation("FundAllocationDocument")
+  fundReleaseDocs      FundRelease[]               @relation("FundReleaseDocument")
+  expenseBills         Expense[]                   @relation("ExpenseBill")
+  revenueReceiptDocs   RevenueReceipt[]            @relation("RevenueReceiptDocument")
+  fundTransferDocs     FundTransfer[]              @relation("FundTransferDocument")
+  openingBalanceDocs   FundAccountOpeningBalance[] @relation("OpeningBalanceEvidence")
+  projectPhotos        ProjectPhoto[]
+  meetingMinutes       GramSabhaMeeting[]          @relation("MeetingMinutesFile")
+  resolutionFiles      Resolution[]                @relation("ResolutionFile")
+  scanEvents           FileScanEvent[]
+  mediaOriginals       MediaAsset[]                @relation("MediaAssetOriginal")
+  mediaOptimized       MediaAsset[]                @relation("MediaAssetOptimized")
+  mediaThumbnails      MediaAsset[]                @relation("MediaAssetThumbnail")
+
+  @@index([gramPanchayatId])
+  @@index([sha256])
+  @@index([scanStatus])
+  @@map("files")
+}

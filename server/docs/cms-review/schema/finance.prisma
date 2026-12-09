@@ -1,0 +1,737 @@
+// Funds, budgets, sanctions, grant receipts, own-source revenue, expenses, fund accounts, opening balances,
+// fund transfers, year closings and the analytics rollup (G5; Stage 7 design v0.4, docs/stage7-review).
+// All amounts INR numeric(15,2); rollup sums numeric(17,2). financialYear "YYYY-YY" (April-March).
+// Integrity rules (DB-enforced; full list in docs/stage7-review/DESIGN.md §4):
+//   * Posting and publication are separate (D1). postingStatus DRAFT -> SUBMITTED -> [VERIFIED] -> APPROVED -> POSTED.
+//     A POSTED row is immutable except its publication fields; publicationStatus PUBLISHED requires POSTED.
+//   * Every money movement belongs to exactly one fund account of the same Panchayat (G1, D7).
+//   * Cash basis (D2, D9): income counts on receivedOn, payments on paymentDate, transfers on transferredOn, and
+//     financialYear must equal the Indian FY of that date. Entry date (createdAt) is kept separately for audit.
+//   * Corrections: REVERSAL (mirror of a POSTED original: same date, amount and dimensions) plus a new entry;
+//     ADJUSTMENT = standalone correction with a reason and evidence. Net = ORIGINAL + ADJUSTMENT - REVERSAL.
+//   * Scheme money cannot be overspent (D5); a fund account cannot go below zero (D10, proposed).
+//   * Own-source revenue is aggregate (no taxpayer-level personal data).
+//   * Analytics totals are read from finance_daily_totals (maintained in the posting transaction) and checked against
+//     the finance_ledger_entries view (SQL-only, not a Prisma model).
+
+enum FundSourceType {
+  CENTRAL_FINANCE_COMMISSION
+  STATE_FINANCE_COMMISSION
+  CENTRAL_SCHEME
+  STATE_SCHEME
+  OWN_SOURCE_REVENUE
+  DONATION
+  OTHER
+}
+
+/// RECEIPT or EXPENDITURE side (budget lines, account heads).
+enum FlowDirection {
+  RECEIPT
+  EXPENDITURE
+}
+
+enum BudgetKind {
+  ORIGINAL
+  REVISED
+}
+
+enum FinancialEntryType {
+  ORIGINAL
+  /// Mirror of a POSTED original (same date, amount and dimensions), counted negative.
+  REVERSAL
+  /// Standalone correction (reason + evidence required); counted like ORIGINAL. Only kind allowed, with REVERSAL,
+  /// in a closed financial year.
+  ADJUSTMENT
+}
+
+enum RevenueType {
+  PROPERTY_TAX
+  WATER_TAX
+  LIGHT_TAX
+  SANITATION_TAX
+  LICENCE_FEE
+  RENT
+  MARKET_FEE
+  INTEREST
+  OTHER
+}
+
+/// v0.2 fixed list. Kept only to show the original classification of migrated expenses; new expenses use the
+/// expense_categories master (D4).
+enum ExpenseCategoryLegacy {
+  CIVIL_WORKS
+  WATER_SUPPLY
+  SANITATION
+  STREET_LIGHTING
+  EDUCATION
+  HEALTH
+  SOCIAL_WELFARE
+  MAINTENANCE
+  SALARIES_AND_HONORARIUM
+  ADMINISTRATION
+  OTHER
+}
+
+enum PaymentMode {
+  PFMS
+  BANK_TRANSFER
+  CHEQUE
+  CASH
+  OTHER
+}
+
+/// Public visibility of a POSTED financial record (D1). Never changes accounting totals.
+enum PublicationStatus {
+  UNPUBLISHED
+  PUBLISHED
+}
+
+enum FundAccountKind {
+  BANK
+  PFMS
+  TREASURY
+  CASH
+  /// One per Panchayat, created by the v0.4 migration for rows entered before fund accounts existed.
+  /// Accepts no new entries.
+  LEGACY
+}
+
+enum FundAccountStatus {
+  ACTIVE
+  CLOSED
+}
+
+enum OpeningBalanceKind {
+  /// Entered once for the account's first financial year on the platform (with evidence).
+  INITIAL
+  /// Computed and stored by a year closing: previous FY's closing balance (D3).
+  CARRY_FORWARD
+}
+
+enum LedgerDirection {
+  INCOME
+  EXPENSE
+  /// Fund transfers: change account balances, never income or expense totals.
+  TRANSFER_IN
+  TRANSFER_OUT
+}
+
+enum LedgerSourceKind {
+  GRANT_RELEASE
+  OWN_REVENUE
+  EXPENSE
+  FUND_TRANSFER
+}
+
+/// Master list of fund sources, e.g. "15th Finance Commission - Tied grant".
+model FundSource {
+  id        String         @id @default(uuid(7)) @db.Uuid
+  code      String         @unique @db.VarChar(64)
+  type      FundSourceType
+  /// LocalizedText
+  name      Json
+  /// null = applies to all states.
+  stateId   String?        @db.Uuid
+  isActive  Boolean        @default(true)
+  createdAt DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime       @updatedAt @db.Timestamptz(3)
+
+  state           State?              @relation(fields: [stateId], references: [id])
+  budgetLines     BudgetLine[]
+  allocations     FundAllocation[]
+  revenueReceipts RevenueReceipt[]
+  expenses        Expense[]
+  projects        Project[]
+  fundAccounts    FundAccount[]
+  dailyTotals     FinanceDailyTotal[]
+
+  @@map("fund_sources")
+}
+
+/// Optional standard account heads (e.g. Model Accounting System), hierarchical.
+model AccountHead {
+  id        String        @id @default(uuid(7)) @db.Uuid
+  code      String        @unique @db.VarChar(32)
+  direction FlowDirection
+  /// LocalizedText
+  name      Json
+  parentId  String?       @db.Uuid
+  /// null = national head.
+  stateId   String?       @db.Uuid
+  isActive  Boolean       @default(true)
+  createdAt DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime      @updatedAt @db.Timestamptz(3)
+
+  parent          AccountHead?     @relation("AccountHeadTree", fields: [parentId], references: [id])
+  children        AccountHead[]    @relation("AccountHeadTree")
+  state           State?           @relation(fields: [stateId], references: [id])
+  budgetLines     BudgetLine[]
+  revenueReceipts RevenueReceipt[]
+  expenses        Expense[]
+
+  @@index([parentId])
+  @@map("account_heads")
+}
+
+/// Annual budget. A revised estimate is a new version (kind REVISED, supersedesId) because a
+/// published budget is immutable. Totals are computed from lines, never stored.
+model Budget {
+  id              String        @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId String        @db.Uuid
+  financialYear   String        @db.VarChar(7)
+  version         Int           @default(1) @db.SmallInt
+  kind            BudgetKind    @default(ORIGINAL)
+  supersedesId    String?       @db.Uuid
+  approvedOn      DateTime?     @db.Date
+  /// Gram Sabha / Panchayat resolution approving the budget.
+  resolutionId    String?       @db.Uuid
+  /// LocalizedText
+  notes           Json?
+  contentStatus   ContentStatus @default(DRAFT)
+  publishedAt     DateTime?     @db.Timestamptz(3)
+  createdById     String?       @db.Uuid
+  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime      @updatedAt @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat @relation(fields: [gramPanchayatId], references: [id])
+  /// Composite FKs keep links inside the same Panchayat.
+  supersedes    Budget?       @relation("BudgetVersions", fields: [supersedesId, gramPanchayatId], references: [id, gramPanchayatId])
+  supersededBy  Budget?       @relation("BudgetVersions")
+  resolution    Resolution?   @relation(fields: [resolutionId, gramPanchayatId], references: [id, gramPanchayatId])
+  createdBy     User?         @relation("BudgetCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  lines         BudgetLine[]
+
+  @@unique([gramPanchayatId, financialYear, version])
+  @@unique([id, gramPanchayatId])
+  @@unique([supersedesId, gramPanchayatId])
+  @@map("budgets")
+}
+
+model BudgetLine {
+  id              String        @id @default(uuid(7)) @db.Uuid
+  budgetId        String        @db.Uuid
+  direction       FlowDirection
+  /// Head code as written in the Panchayat's books.
+  headCode        String?       @db.VarChar(32)
+  accountHeadId   String?       @db.Uuid
+  /// LocalizedText
+  head            Json
+  fundSourceId    String?       @db.Uuid
+  estimatedAmount Decimal       @db.Decimal(15, 2)
+  displayOrder    Int           @default(0)
+  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime      @updatedAt @db.Timestamptz(3)
+
+  /// Lines of a DRAFT budget may be deleted with it; a published budget cannot be deleted.
+  budget      Budget       @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  accountHead AccountHead? @relation(fields: [accountHeadId], references: [id])
+  fundSource  FundSource?  @relation(fields: [fundSourceId], references: [id], onDelete: SetNull)
+  expenses    Expense[]
+
+  @@index([budgetId, direction])
+  @@map("budget_lines")
+}
+
+/// Funds sanctioned to a Panchayat (grant order). Not money: never affects cash, balances or income (D9).
+/// Money actually received = fund_releases.
+model FundAllocation {
+  id                String             @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId   String             @db.Uuid
+  financialYear     String             @db.VarChar(7)
+  fundSourceId      String             @db.Uuid
+  /// D5: optional programme link. Releases inherit it through allocationId (not stored again).
+  schemeId          String?            @db.Uuid
+  sanctionedAmount  Decimal            @db.Decimal(15, 2)
+  orderNumber       String?            @db.VarChar(120)
+  orderDate         DateTime?          @db.Date
+  /// LocalizedText
+  purpose           Json?
+  documentFileId    String?            @db.Uuid
+  entryType         FinancialEntryType @default(ORIGINAL)
+  reversalOfId      String?            @db.Uuid
+  correctionReason  String?            @db.VarChar(1000)
+  /// D1 accounting workflow: DRAFT, SUBMITTED, VERIFIED, APPROVED or POSTED only (CHECK). POSTED = immutable.
+  postingStatus     ContentStatus      @default(DRAFT)
+  postedAt          DateTime?          @db.Timestamptz(3)
+  /// Null only on rows migrated from v0.2 (posted before the actor was recorded).
+  postedById        String?            @db.Uuid
+  /// D1 public visibility; PUBLISHED only when POSTED.
+  publicationStatus PublicationStatus  @default(UNPUBLISHED)
+  publishedAt       DateTime?          @db.Timestamptz(3)
+  createdById       String?            @db.Uuid
+  createdAt         DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime           @updatedAt @db.Timestamptz(3)
+  deletedAt         DateTime?          @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat   @relation(fields: [gramPanchayatId], references: [id])
+  fundSource    FundSource      @relation(fields: [fundSourceId], references: [id])
+  scheme        Scheme?         @relation(fields: [schemeId], references: [id], onDelete: Restrict)
+  document      FileObject?     @relation("FundAllocationDocument", fields: [documentFileId], references: [id], onDelete: SetNull)
+  reversalOf    FundAllocation? @relation("FundAllocationReversal", fields: [reversalOfId, gramPanchayatId], references: [id, gramPanchayatId])
+  reversedBy    FundAllocation? @relation("FundAllocationReversal")
+  createdBy     User?           @relation("FundAllocationCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  postedBy      User?           @relation("FundAllocationPostedBy", fields: [postedById], references: [id], onDelete: Restrict)
+  releases      FundRelease[]
+
+  @@unique([id, gramPanchayatId])
+  @@unique([reversalOfId, gramPanchayatId])
+  @@index([gramPanchayatId, financialYear, postingStatus])
+  @@index([schemeId])
+  @@map("fund_allocations")
+}
+
+/// Grant instalment against an allocation. Counts as income on receivedOn, the date it was credited to the fund
+/// account (D2, D9); releasedOn (date released by the government) is kept separately. receivedOn is required to post.
+model FundRelease {
+  id                   String             @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId      String             @db.Uuid
+  allocationId         String             @db.Uuid
+  /// Account credited. Must be ACTIVE, not LEGACY, and match the account's dedicated source / scheme.
+  fundAccountId        String             @db.Uuid
+  installmentNumber    Int                @db.SmallInt
+  amount               Decimal            @db.Decimal(15, 2)
+  releasedOn           DateTime           @db.Date
+  receivedOn           DateTime?          @db.Date
+  /// True only for v0.2 rows whose receivedOn was filled from releasedOn by the migration.
+  receivedOnEstimated  Boolean            @default(false)
+  /// PFMS / UTR / bank transaction reference.
+  transactionReference String?            @db.VarChar(120)
+  documentFileId       String?            @db.Uuid
+  entryType            FinancialEntryType @default(ORIGINAL)
+  reversalOfId         String?            @db.Uuid
+  correctionReason     String?            @db.VarChar(1000)
+  /// D1 accounting workflow: DRAFT, SUBMITTED, VERIFIED, APPROVED or POSTED only (CHECK). POSTED = immutable.
+  postingStatus        ContentStatus      @default(DRAFT)
+  postedAt             DateTime?          @db.Timestamptz(3)
+  /// Null only on rows migrated from v0.2 (posted before the actor was recorded).
+  postedById           String?            @db.Uuid
+  /// D1 public visibility; PUBLISHED only when POSTED.
+  publicationStatus    PublicationStatus  @default(UNPUBLISHED)
+  publishedAt          DateTime?          @db.Timestamptz(3)
+  createdById          String?            @db.Uuid
+  createdAt            DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime           @updatedAt @db.Timestamptz(3)
+  deletedAt            DateTime?          @db.Timestamptz(3)
+
+  /// Composite FK: the allocation must belong to the same Panchayat.
+  allocation  FundAllocation @relation(fields: [allocationId, gramPanchayatId], references: [id, gramPanchayatId])
+  fundAccount FundAccount    @relation(fields: [fundAccountId, gramPanchayatId], references: [id, gramPanchayatId])
+  document    FileObject?    @relation("FundReleaseDocument", fields: [documentFileId], references: [id], onDelete: SetNull)
+  reversalOf  FundRelease?   @relation("FundReleaseReversal", fields: [reversalOfId, gramPanchayatId], references: [id, gramPanchayatId])
+  reversedBy  FundRelease?   @relation("FundReleaseReversal")
+  createdBy   User?          @relation("FundReleaseCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  postedBy    User?          @relation("FundReleasePostedBy", fields: [postedById], references: [id], onDelete: Restrict)
+
+  @@unique([id, gramPanchayatId])
+  @@unique([allocationId, installmentNumber], map: "fund_releases_installment_key", where: raw("\"entryType\" = 'ORIGINAL' AND \"deletedAt\" IS NULL"))
+  @@unique([reversalOfId, gramPanchayatId])
+  @@index([gramPanchayatId, postingStatus, receivedOn])
+  @@index([fundAccountId, postingStatus])
+  @@map("fund_releases")
+}
+
+/// Own-source revenue (aggregate figures only, no taxpayer data). One row per amount received into a fund account,
+/// counted on receivedOn (D2). periodStart / periodEnd describe the collection period, for information only.
+model RevenueReceipt {
+  id                  String             @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId     String             @db.Uuid
+  financialYear       String             @db.VarChar(7)
+  revenueType         RevenueType
+  fundSourceId        String?            @db.Uuid
+  accountHeadId       String?            @db.Uuid
+  /// Account the money was received into (cash book or bank).
+  fundAccountId       String             @db.Uuid
+  /// D5: optional, e.g. a beneficiary or Panchayat contribution to a scheme.
+  schemeId            String?            @db.Uuid
+  amount              Decimal            @db.Decimal(15, 2)
+  /// D2: date actually received; decides day, month and financialYear. Must be >= periodStart.
+  receivedOn          DateTime           @db.Date
+  /// True only for v0.2 rows whose receivedOn was filled from periodEnd by the migration.
+  receivedOnEstimated Boolean            @default(false)
+  periodStart         DateTime           @db.Date
+  periodEnd           DateTime           @db.Date
+  /// Receipt / challan scan; required for ADJUSTMENT.
+  documentFileId      String?            @db.Uuid
+  referenceNumber     String?            @db.VarChar(120)
+  /// LocalizedText
+  description         Json?
+  entryType           FinancialEntryType @default(ORIGINAL)
+  reversalOfId        String?            @db.Uuid
+  correctionReason    String?            @db.VarChar(1000)
+  /// D1 accounting workflow: DRAFT, SUBMITTED, VERIFIED, APPROVED or POSTED only (CHECK). POSTED = immutable.
+  postingStatus       ContentStatus      @default(DRAFT)
+  postedAt            DateTime?          @db.Timestamptz(3)
+  /// Null only on rows migrated from v0.2 (posted before the actor was recorded).
+  postedById          String?            @db.Uuid
+  /// D1 public visibility; PUBLISHED only when POSTED.
+  publicationStatus   PublicationStatus  @default(UNPUBLISHED)
+  publishedAt         DateTime?          @db.Timestamptz(3)
+  createdById         String?            @db.Uuid
+  createdAt           DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime           @updatedAt @db.Timestamptz(3)
+  deletedAt           DateTime?          @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat   @relation(fields: [gramPanchayatId], references: [id])
+  fundSource    FundSource?     @relation(fields: [fundSourceId], references: [id])
+  accountHead   AccountHead?    @relation(fields: [accountHeadId], references: [id])
+  fundAccount   FundAccount     @relation(fields: [fundAccountId, gramPanchayatId], references: [id, gramPanchayatId])
+  scheme        Scheme?         @relation(fields: [schemeId], references: [id], onDelete: Restrict)
+  document      FileObject?     @relation("RevenueReceiptDocument", fields: [documentFileId], references: [id], onDelete: Restrict)
+  reversalOf    RevenueReceipt? @relation("RevenueReceiptReversal", fields: [reversalOfId, gramPanchayatId], references: [id, gramPanchayatId])
+  reversedBy    RevenueReceipt? @relation("RevenueReceiptReversal")
+  createdBy     User?           @relation("RevenueReceiptCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  postedBy      User?           @relation("RevenueReceiptPostedBy", fields: [postedById], references: [id], onDelete: Restrict)
+
+  @@unique([id, gramPanchayatId])
+  @@unique([reversalOfId, gramPanchayatId])
+  @@index([gramPanchayatId, postingStatus, receivedOn])
+  @@index([fundAccountId, postingStatus])
+  @@index([schemeId])
+  @@map("revenue_receipts")
+}
+
+/// A payment actually made (cash basis, D9): counts on paymentDate. Unpaid bills are not recorded in release 1.
+model Expense {
+  id                   String                 @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId      String                 @db.Uuid
+  financialYear        String                 @db.VarChar(7)
+  /// D4 configurable category; must be active (and of the Panchayat's state, or platform) when entered.
+  categoryId           String                 @db.Uuid
+  /// Original v0.2 category of migrated rows; null for new rows.
+  legacyCategory       ExpenseCategoryLegacy?
+  /// Account paid from. Must be ACTIVE, not LEGACY, and match the account's dedicated source / scheme.
+  fundAccountId        String                 @db.Uuid
+  fundSourceId         String?                @db.Uuid
+  /// D5: filled from the project's scheme when the project has one (frozen at entry, so later project edits do not
+  /// rewrite history); must match it if both are given. Posting is blocked when it exceeds the scheme's available funds.
+  /// Null on rows migrated from v0.2 (their allocations had no scheme either).
+  schemeId             String?                @db.Uuid
+  accountHeadId        String?                @db.Uuid
+  projectId            String?                @db.Uuid
+  budgetLineId         String?                @db.Uuid
+  /// LocalizedText
+  description          Json
+  amount               Decimal                @db.Decimal(15, 2)
+  paymentDate          DateTime               @db.Date
+  paymentMode          PaymentMode            @default(PFMS)
+  /// D9: invoice / bill date and number, kept separately from the payment date. Never affect cash figures.
+  invoiceDate          DateTime?              @db.Date
+  invoiceNumber        String?                @db.VarChar(64)
+  voucherNumber        String?                @db.VarChar(64)
+  /// PFMS / UTR / cheque number.
+  transactionReference String?                @db.VarChar(120)
+  payeeName            String?                @db.VarChar(200)
+  billFileId           String?                @db.Uuid
+  entryType            FinancialEntryType     @default(ORIGINAL)
+  reversalOfId         String?                @db.Uuid
+  correctionReason     String?                @db.VarChar(1000)
+  /// D1 accounting workflow: DRAFT, SUBMITTED, VERIFIED, APPROVED or POSTED only (CHECK). POSTED = immutable.
+  postingStatus        ContentStatus          @default(DRAFT)
+  postedAt             DateTime?              @db.Timestamptz(3)
+  /// Null only on rows migrated from v0.2 (posted before the actor was recorded).
+  postedById           String?                @db.Uuid
+  /// D1 public visibility; PUBLISHED only when POSTED.
+  publicationStatus    PublicationStatus      @default(UNPUBLISHED)
+  publishedAt          DateTime?              @db.Timestamptz(3)
+  createdById          String?                @db.Uuid
+  createdAt            DateTime               @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime               @updatedAt @db.Timestamptz(3)
+  deletedAt            DateTime?              @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat   @relation(fields: [gramPanchayatId], references: [id])
+  category      ExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  fundAccount   FundAccount     @relation(fields: [fundAccountId, gramPanchayatId], references: [id, gramPanchayatId])
+  scheme        Scheme?         @relation(fields: [schemeId], references: [id], onDelete: Restrict)
+  fundSource    FundSource?     @relation(fields: [fundSourceId], references: [id], onDelete: SetNull)
+  accountHead   AccountHead?    @relation(fields: [accountHeadId], references: [id])
+  /// Composite FK: a project of the same Panchayat.
+  project       Project?        @relation(fields: [projectId, gramPanchayatId], references: [id, gramPanchayatId])
+  budgetLine    BudgetLine?     @relation(fields: [budgetLineId], references: [id])
+  bill          FileObject?     @relation("ExpenseBill", fields: [billFileId], references: [id], onDelete: SetNull)
+  reversalOf    Expense?        @relation("ExpenseReversal", fields: [reversalOfId, gramPanchayatId], references: [id, gramPanchayatId])
+  reversedBy    Expense?        @relation("ExpenseReversal")
+  createdBy     User?           @relation("ExpenseCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  postedBy      User?           @relation("ExpensePostedBy", fields: [postedById], references: [id], onDelete: Restrict)
+
+  @@unique([id, gramPanchayatId])
+  /// The same voucher cannot be entered twice in a Panchayat's financial year.
+  @@unique([gramPanchayatId, financialYear, voucherNumber], map: "expenses_voucher_key", where: raw("\"voucherNumber\" IS NOT NULL AND \"entryType\" = 'ORIGINAL' AND \"deletedAt\" IS NULL"))
+  @@unique([reversalOfId, gramPanchayatId])
+  @@index([gramPanchayatId, postingStatus, paymentDate])
+  @@index([fundAccountId, postingStatus])
+  @@index([projectId])
+  @@index([schemeId])
+  @@index([categoryId])
+  @@map("expenses")
+}
+
+// ===== v0.4 additions (Stage 7) ===================================================================================
+
+/// D4: configurable, bilingual expense categories. Platform rows (stateId null) apply everywhere; state rows only in
+/// that state. Never deleted: deactivated categories stay on historical expenses but cannot be chosen for new ones.
+/// code is immutable once used.
+model ExpenseCategory {
+  id            String    @id @default(uuid(7)) @db.Uuid
+  /// e.g. ROAD_CONSTRUCTION. A state code may not repeat a platform code.
+  code          String    @db.VarChar(48)
+  /// null = platform category.
+  stateId       String?   @db.Uuid
+  /// LocalizedText (en + gu required)
+  name          Json
+  /// LocalizedText
+  description   Json?
+  sortOrder     Int       @default(0)
+  isActive      Boolean   @default(true)
+  deactivatedAt DateTime? @db.Timestamptz(3)
+  createdById   String?   @db.Uuid
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+
+  state       State?              @relation(fields: [stateId], references: [id], onDelete: Restrict)
+  createdBy   User?               @relation("ExpenseCategoryCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  expenses    Expense[]
+  dailyTotals FinanceDailyTotal[]
+
+  @@unique([code], map: "expense_categories_platform_key", where: raw("\"stateId\" IS NULL"))
+  @@unique([code, stateId], map: "expense_categories_state_key", where: raw("\"stateId\" IS NOT NULL"))
+  @@index([stateId, isActive, sortOrder])
+  @@map("expense_categories")
+}
+
+/// G1, D7: a bank / PFMS / treasury / cash account of a Panchayat in which money is held. Only the last four digits
+/// of an account number are stored. Closed only with a zero balance; never deleted once used.
+model FundAccount {
+  id                 String            @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId    String            @db.Uuid
+  /// Short code, unique in the Panchayat, e.g. "15FC-TIED", "CASH".
+  code               String            @db.VarChar(32)
+  /// LocalizedText
+  name               Json
+  kind               FundAccountKind
+  /// Bank or treasury name; null for CASH and LEGACY.
+  bankName           String?           @db.VarChar(120)
+  /// Last four digits only (D7); null for CASH and LEGACY.
+  accountNumberLast4 String?           @db.Char(4)
+  /// Dedicated to one fund source: every entry in the account must carry it, so its opening balance is
+  /// attributable to that source (D6 single-source rule).
+  fundSourceId       String?           @db.Uuid
+  /// Dedicated to one scheme: every entry must carry it; its opening balance counts as scheme funds (D5).
+  schemeId           String?           @db.Uuid
+  /// First financial year kept on the platform. Its INITIAL opening balance must be POSTED before any entry is
+  /// posted, and entries dated before 1 April of that year are refused.
+  firstFinancialYear String            @db.VarChar(7)
+  status             FundAccountStatus @default(ACTIVE)
+  openedOn           DateTime?         @db.Date
+  closedOn           DateTime?         @db.Date
+  closeReason        String?           @db.VarChar(500)
+  displayOrder       Int               @default(0)
+  createdById        String?           @db.Uuid
+  createdAt          DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime          @updatedAt @db.Timestamptz(3)
+
+  gramPanchayat   GramPanchayat               @relation(fields: [gramPanchayatId], references: [id], onDelete: Restrict)
+  fundSource      FundSource?                 @relation(fields: [fundSourceId], references: [id], onDelete: Restrict)
+  scheme          Scheme?                     @relation(fields: [schemeId], references: [id], onDelete: Restrict)
+  createdBy       User?                       @relation("FundAccountCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  openingBalances FundAccountOpeningBalance[]
+  releases        FundRelease[]
+  revenueReceipts RevenueReceipt[]
+  expenses        Expense[]
+  transfersOut    FundTransfer[]              @relation("FundTransferFrom")
+  transfersIn     FundTransfer[]              @relation("FundTransferTo")
+  roleAssignments RoleAssignmentFundAccount[]
+  dailyTotals     FinanceDailyTotal[]
+
+  @@unique([gramPanchayatId, code])
+  @@unique([id, gramPanchayatId])
+  @@index([fundSourceId])
+  @@index([schemeId])
+  @@map("fund_accounts")
+}
+
+/// D3: opening balance of a fund account for a financial year, never overwritten.
+/// INITIAL: entered once for the account's first FY (reason + evidence, posting workflow); a correction is a new
+/// version that supersedes it. CARRY_FORWARD: written by a year closing when it is posted, equal to the previous FY's
+/// computed closing balance (DB-verified); a re-closing writes a new version.
+model FundAccountOpeningBalance {
+  id                String             @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId   String             @db.Uuid
+  fundAccountId     String             @db.Uuid
+  financialYear     String             @db.VarChar(7)
+  kind              OpeningBalanceKind
+  version           Int                @default(1) @db.SmallInt
+  supersedesId      String?            @db.Uuid
+  /// Set exactly for CARRY_FORWARD: the closing of the previous FY that computed it.
+  closingId         String?            @db.Uuid
+  /// >= 0 (D10).
+  amount            Decimal            @db.Decimal(15, 2)
+  /// Required for INITIAL and for every version > 1.
+  reason            String?            @db.VarChar(1000)
+  /// Bank statement / cash book page; required for INITIAL.
+  evidenceFileId    String?            @db.Uuid
+  postingStatus     ContentStatus      @default(DRAFT)
+  postedAt          DateTime?          @db.Timestamptz(3)
+  postedById        String?            @db.Uuid
+  publicationStatus PublicationStatus  @default(UNPUBLISHED)
+  publishedAt       DateTime?          @db.Timestamptz(3)
+  createdById       String?            @db.Uuid
+  createdAt         DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime           @updatedAt @db.Timestamptz(3)
+
+  fundAccount  FundAccount                @relation(fields: [fundAccountId, gramPanchayatId], references: [id, gramPanchayatId])
+  supersedes   FundAccountOpeningBalance? @relation("OpeningBalanceVersions", fields: [supersedesId, gramPanchayatId], references: [id, gramPanchayatId])
+  supersededBy FundAccountOpeningBalance? @relation("OpeningBalanceVersions")
+  closing      FinancialYearClosing?      @relation(fields: [closingId, gramPanchayatId], references: [id, gramPanchayatId])
+  evidence     FileObject?                @relation("OpeningBalanceEvidence", fields: [evidenceFileId], references: [id], onDelete: Restrict)
+  createdBy    User?                      @relation("OpeningBalanceCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  postedBy     User?                      @relation("OpeningBalancePostedBy", fields: [postedById], references: [id], onDelete: Restrict)
+
+  @@unique([fundAccountId, financialYear, version])
+  @@unique([id, gramPanchayatId])
+  @@unique([supersedesId, gramPanchayatId])
+  @@unique([closingId, fundAccountId])
+  @@index([gramPanchayatId, financialYear])
+  @@map("fund_account_opening_balances")
+}
+
+/// D3: closing of a Panchayat's financial year. Allowed only when no entry dated in that FY is pending and the
+/// previous FY is closed. Posting it writes one CARRY_FORWARD opening balance per fund account for the next FY.
+/// The stored totals are an attestation: the DB checks at posting that they equal the ledger. A correction posted
+/// into a closed FY makes the closing out of date (reconciliation flags it) until a new version is posted.
+model FinancialYearClosing {
+  id                String            @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId   String            @db.Uuid
+  financialYear     String            @db.VarChar(7)
+  version           Int               @default(1) @db.SmallInt
+  supersedesId      String?           @db.Uuid
+  /// Required for version > 1.
+  reason            String?           @db.VarChar(1000)
+  openingTotal      Decimal           @db.Decimal(15, 2)
+  incomeTotal       Decimal           @db.Decimal(15, 2)
+  expenseTotal      Decimal           @db.Decimal(15, 2)
+  closingTotal      Decimal           @db.Decimal(15, 2)
+  postingStatus     ContentStatus     @default(DRAFT)
+  postedAt          DateTime?         @db.Timestamptz(3)
+  postedById        String?           @db.Uuid
+  publicationStatus PublicationStatus @default(UNPUBLISHED)
+  publishedAt       DateTime?         @db.Timestamptz(3)
+  createdById       String?           @db.Uuid
+  createdAt         DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime          @updatedAt @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat               @relation(fields: [gramPanchayatId], references: [id], onDelete: Restrict)
+  supersedes    FinancialYearClosing?       @relation("YearClosingVersions", fields: [supersedesId, gramPanchayatId], references: [id, gramPanchayatId])
+  supersededBy  FinancialYearClosing?       @relation("YearClosingVersions")
+  createdBy     User?                       @relation("YearClosingCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  postedBy      User?                       @relation("YearClosingPostedBy", fields: [postedById], references: [id], onDelete: Restrict)
+  carryForwards FundAccountOpeningBalance[]
+
+  @@unique([gramPanchayatId, financialYear, version])
+  @@unique([id, gramPanchayatId])
+  @@unique([supersedesId, gramPanchayatId])
+  @@map("financial_year_closings")
+}
+
+/// D7: money moved between two fund accounts of the same Panchayat (e.g. cash deposited in the bank). Changes the
+/// two balances; never income or expense. Same posting workflow and correction rules; ADJUSTMENT (with evidence)
+/// re-enters a reversed transfer in a closed year. A fund-source-dedicated account transfers only within its source.
+model FundTransfer {
+  id                   String             @id @default(uuid(7)) @db.Uuid
+  gramPanchayatId      String             @db.Uuid
+  fromFundAccountId    String             @db.Uuid
+  toFundAccountId      String             @db.Uuid
+  amount               Decimal            @db.Decimal(15, 2)
+  transferredOn        DateTime           @db.Date
+  financialYear        String             @db.VarChar(7)
+  /// Deposit slip / UTR / cheque number.
+  transactionReference String?            @db.VarChar(120)
+  /// LocalizedText
+  description          Json?
+  documentFileId       String?            @db.Uuid
+  entryType            FinancialEntryType @default(ORIGINAL)
+  reversalOfId         String?            @db.Uuid
+  correctionReason     String?            @db.VarChar(1000)
+  postingStatus        ContentStatus      @default(DRAFT)
+  postedAt             DateTime?          @db.Timestamptz(3)
+  postedById           String?            @db.Uuid
+  publicationStatus    PublicationStatus  @default(UNPUBLISHED)
+  publishedAt          DateTime?          @db.Timestamptz(3)
+  createdById          String?            @db.Uuid
+  createdAt            DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime           @updatedAt @db.Timestamptz(3)
+  deletedAt            DateTime?          @db.Timestamptz(3)
+
+  fromAccount FundAccount   @relation("FundTransferFrom", fields: [fromFundAccountId, gramPanchayatId], references: [id, gramPanchayatId])
+  toAccount   FundAccount   @relation("FundTransferTo", fields: [toFundAccountId, gramPanchayatId], references: [id, gramPanchayatId])
+  document    FileObject?   @relation("FundTransferDocument", fields: [documentFileId], references: [id], onDelete: Restrict)
+  reversalOf  FundTransfer? @relation("FundTransferReversal", fields: [reversalOfId, gramPanchayatId], references: [id, gramPanchayatId])
+  reversedBy  FundTransfer? @relation("FundTransferReversal")
+  createdBy   User?         @relation("FundTransferCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  postedBy    User?         @relation("FundTransferPostedBy", fields: [postedById], references: [id], onDelete: Restrict)
+
+  @@unique([id, gramPanchayatId])
+  @@unique([reversalOfId, gramPanchayatId])
+  @@index([gramPanchayatId, postingStatus, transferredOn])
+  @@index([fromFundAccountId, postingStatus])
+  @@index([toFundAccountId, postingStatus])
+  @@map("fund_transfers")
+}
+
+/// D7: limits a Panchayat-scope role assignment to some fund accounts of that Panchayat. No rows = all accounts.
+model RoleAssignmentFundAccount {
+  roleAssignmentId String   @db.Uuid
+  fundAccountId    String   @db.Uuid
+  gramPanchayatId  String   @db.Uuid
+  createdById      String?  @db.Uuid
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+
+  roleAssignment RoleAssignment @relation(fields: [roleAssignmentId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Cascade)
+  fundAccount    FundAccount    @relation(fields: [fundAccountId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  createdBy      User?          @relation("RoleAssignmentFundAccountCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@id([roleAssignmentId, fundAccountId])
+  @@index([fundAccountId])
+  @@map("role_assignment_fund_accounts")
+}
+
+/// Derived daily totals per Panchayat and dimension combination. Never entered by hand: maintained by triggers in
+/// the same transaction that posts, reverses, publishes or unpublishes an entry, and checked nightly against the
+/// finance_ledger_entries view. Every analytics total (daily, monthly, yearly, summary, breakdowns) is summed from
+/// this one table, for admin (posted*) and public (published*) bases alike.
+model FinanceDailyTotal {
+  id                     BigInt           @id @default(autoincrement())
+  gramPanchayatId        String           @db.Uuid
+  entryDate              DateTime         @db.Date
+  financialYear          String           @db.VarChar(7)
+  direction              LedgerDirection
+  sourceKind             LedgerSourceKind
+  fundAccountId          String           @db.Uuid
+  fundSourceId           String?          @db.Uuid
+  schemeId               String?          @db.Uuid
+  categoryId             String?          @db.Uuid
+  projectId              String?          @db.Uuid
+  /// md5 of direction, sourceKind and the five dimension ids (NULL-safe): one row per combination and day.
+  dimensionKey           String           @db.Char(32)
+  /// Net signed sum of POSTED entries (reversals subtracted).
+  postedAmount           Decimal          @default(0) @db.Decimal(17, 2)
+  /// ORIGINAL + ADJUSTMENT entries; reversals counted separately.
+  postedEntryCount       Int              @default(0)
+  postedReversalCount    Int              @default(0)
+  /// Same measures for POSTED and PUBLISHED entries.
+  publishedAmount        Decimal          @default(0) @db.Decimal(17, 2)
+  publishedEntryCount    Int              @default(0)
+  publishedReversalCount Int              @default(0)
+  updatedAt              DateTime         @default(now()) @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat    @relation(fields: [gramPanchayatId], references: [id], onDelete: Restrict)
+  fundAccount   FundAccount      @relation(fields: [fundAccountId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  fundSource    FundSource?      @relation(fields: [fundSourceId], references: [id], onDelete: Restrict)
+  scheme        Scheme?          @relation(fields: [schemeId], references: [id], onDelete: Restrict)
+  category      ExpenseCategory? @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  project       Project?         @relation(fields: [projectId], references: [id], onDelete: Restrict)
+
+  @@unique([gramPanchayatId, entryDate, dimensionKey])
+  @@index([gramPanchayatId, financialYear])
+  @@index([entryDate, gramPanchayatId])
+  @@map("finance_daily_totals")
+}

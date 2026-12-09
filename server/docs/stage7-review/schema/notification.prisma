@@ -1,0 +1,202 @@
+// Notifications: in-app inbox, per-user preferences and opt-out, area subscriptions, targeted
+// broadcasts (user / Panchayat / village / ward / locality) and per-device push delivery (FCM).
+//
+// Flow: a module creates a NotificationBroadcast (or a single-user notification). The
+// `notifications` worker resolves the audience — users whose home place or subscriptions match the
+// target, who are active, and whose settings and preferences allow the type — writes one
+// Notification per user (deduplicated by dedupeKey) and one NotificationDelivery per enabled,
+// valid device, then sends through FCM. Precise location is never used for targeting; only the
+// places a user chose (home place, subscriptions).
+
+/// Also the preference category: users opt in / out per type.
+enum NotificationType {
+  GRIEVANCE_UPDATE
+  ANNOUNCEMENT
+  MEETING
+  PROJECT_UPDATE
+  /// Security and account notices; cannot be switched off (DB CHECK).
+  SYSTEM
+  FINANCE_UPDATE
+  EVENT
+  QUERY_RESPONSE
+}
+
+enum NotificationTargetLevel {
+  USER
+  PANCHAYAT
+  VILLAGE
+  WARD
+  LOCALITY
+}
+
+enum BroadcastStatus {
+  SCHEDULED
+  QUEUED
+  SENDING
+  SENT
+  PARTIALLY_FAILED
+  FAILED
+  CANCELLED
+}
+
+enum DeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+  /// FCM reported the token invalid; the device token is invalidated.
+  INVALID_TOKEN
+  /// Not sent: device or user push disabled, or quiet hours.
+  SKIPPED
+}
+
+/// In-app inbox entry, one per user. Push delivery per device is in NotificationDelivery.
+model Notification {
+  id          String           @id @default(uuid(7)) @db.Uuid
+  userId      String           @db.Uuid
+  type        NotificationType
+  /// LocalizedText
+  title       Json
+  /// LocalizedText
+  body        Json
+  /// Deep-link payload for the mobile app, e.g. { "grievanceId": "..." }.
+  data        Json?
+  broadcastId String?          @db.Uuid
+  /// Idempotency key: the same event never notifies a user twice (unique per user).
+  dedupeKey   String?          @db.VarChar(128)
+  readAt      DateTime?        @db.Timestamptz(3)
+  createdAt   DateTime         @default(now()) @db.Timestamptz(3)
+
+  user       User                   @relation(fields: [userId], references: [id])
+  broadcast  NotificationBroadcast? @relation(fields: [broadcastId], references: [id], onDelete: SetNull)
+  deliveries NotificationDelivery[]
+
+  @@unique([userId, dedupeKey], map: "notifications_dedupe_key", where: raw("\"dedupeKey\" IS NOT NULL"))
+  @@index([userId, createdAt])
+  @@index([userId, readAt])
+  @@index([broadcastId])
+  @@map("notifications")
+}
+
+/// Global push settings of a user (row optional; absent = defaults).
+model NotificationSettings {
+  userId          String   @id @db.Uuid
+  /// Master opt-out for push (in-app inbox entries are still created).
+  pushEnabled     Boolean  @default(true)
+  /// Quiet hours in minutes after local midnight (Asia/Kolkata), both or neither (DB CHECK).
+  quietHoursStart Int?     @db.SmallInt
+  quietHoursEnd   Int?     @db.SmallInt
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("notification_settings")
+}
+
+/// Per-type opt-in / opt-out (row optional; absent = enabled).
+model NotificationPreference {
+  userId       String           @db.Uuid
+  type         NotificationType
+  pushEnabled  Boolean          @default(true)
+  inAppEnabled Boolean          @default(true)
+  updatedAt    DateTime         @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, type])
+  @@map("notification_preferences")
+}
+
+/// Places a user follows in addition to their home place (e.g. a parent's village, a field's
+/// falia). Composite FKs keep village / ward / locality inside the Panchayat.
+model NotificationSubscription {
+  id              String                  @id @default(uuid(7)) @db.Uuid
+  userId          String                  @db.Uuid
+  level           NotificationTargetLevel
+  gramPanchayatId String                  @db.Uuid
+  villageId       String?                 @db.Uuid
+  wardId          String?                 @db.Uuid
+  localityId      String?                 @db.Uuid
+  /// "<level>:<id of the most specific place>" (DB CHECK); one subscription per place.
+  targetKey       String                  @db.VarChar(64)
+  createdAt       DateTime                @default(now()) @db.Timestamptz(3)
+
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  gramPanchayat GramPanchayat @relation(fields: [gramPanchayatId], references: [id])
+  village       Village?      @relation(fields: [villageId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  ward          Ward?         @relation(fields: [wardId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  locality      Locality?     @relation(fields: [localityId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+
+  @@unique([userId, targetKey])
+  @@index([gramPanchayatId, level])
+  @@index([villageId])
+  @@index([wardId])
+  @@index([localityId])
+  @@map("notification_subscriptions")
+}
+
+/// A notification addressed to one user or to everyone in a Panchayat / village / ward / locality.
+model NotificationBroadcast {
+  id              String                  @id @default(uuid(7)) @db.Uuid
+  type            NotificationType
+  targetLevel     NotificationTargetLevel
+  /// Required for every level except USER (DB CHECK).
+  gramPanchayatId String?                 @db.Uuid
+  villageId       String?                 @db.Uuid
+  wardId          String?                 @db.Uuid
+  localityId      String?                 @db.Uuid
+  targetUserId    String?                 @db.Uuid
+  /// LocalizedText
+  title           Json
+  /// LocalizedText
+  body            Json
+  data            Json?
+  /// What triggered it, e.g. ("announcement", <id>).
+  sourceType      String?                 @db.VarChar(32)
+  sourceId        String?                 @db.Uuid
+  /// Idempotency: the same source event is broadcast once.
+  dedupeKey       String                  @unique @db.VarChar(128)
+  status          BroadcastStatus         @default(QUEUED)
+  scheduledAt     DateTime?               @db.Timestamptz(3)
+  startedAt       DateTime?               @db.Timestamptz(3)
+  completedAt     DateTime?               @db.Timestamptz(3)
+  recipientCount  Int                     @default(0)
+  sentCount       Int                     @default(0)
+  failedCount     Int                     @default(0)
+  createdById     String?                 @db.Uuid
+  createdAt       DateTime                @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime                @updatedAt @db.Timestamptz(3)
+
+  gramPanchayat GramPanchayat? @relation(fields: [gramPanchayatId], references: [id], onDelete: Restrict)
+  village       Village?       @relation(fields: [villageId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  ward          Ward?          @relation(fields: [wardId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  locality      Locality?      @relation(fields: [localityId, gramPanchayatId], references: [id, gramPanchayatId], onDelete: Restrict)
+  targetUser    User?          @relation("BroadcastTargetUser", fields: [targetUserId], references: [id], onDelete: Restrict)
+  createdBy     User?          @relation("BroadcastCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  notifications Notification[]
+
+  @@index([gramPanchayatId, createdAt])
+  @@index([status, scheduledAt])
+  @@map("notification_broadcasts")
+}
+
+/// One push attempt record per notification and device (FCM).
+model NotificationDelivery {
+  id                String         @id @default(uuid(7)) @db.Uuid
+  notificationId    String         @db.Uuid
+  deviceTokenId     String?        @db.Uuid
+  status            DeliveryStatus @default(PENDING)
+  attempts          Int            @default(0)
+  providerMessageId String?        @db.VarChar(256)
+  errorCode         String?        @db.VarChar(64)
+  lastAttemptAt     DateTime?      @db.Timestamptz(3)
+  sentAt            DateTime?      @db.Timestamptz(3)
+  createdAt         DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime       @updatedAt @db.Timestamptz(3)
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+  deviceToken  DeviceToken? @relation(fields: [deviceTokenId], references: [id], onDelete: SetNull)
+
+  @@unique([notificationId, deviceTokenId])
+  @@index([status, lastAttemptAt])
+  @@map("notification_deliveries")
+}
