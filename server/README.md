@@ -18,7 +18,8 @@ NestJS 12 modular monolith · PostgreSQL + Prisma 7 · Redis + BullMQ · TypeScr
 npm install                      # also generates the Prisma client
 cp .env.example .env             # then set JWT_ACCESS_SECRET and OTP_HASH_SECRET (openssl rand -hex 32)
 
-# PostgreSQL 15 (Homebrew, persistent), once:
+# PostgreSQL 15 (Homebrew, persistent), once (afterwards `npm run dev:all` in pc/ starts it and
+# Ctrl+C / `npm run dev:stop` stop it; when running the server on its own, start it yourself):
 brew services start postgresql@15             # port 5433 set in postgresql.conf
 /opt/homebrew/opt/postgresql@15/bin/createuser -h 127.0.0.1 -p 5433 --pwprompt gram_panchayat
 /opt/homebrew/opt/postgresql@15/bin/createdb -h 127.0.0.1 -p 5433 \

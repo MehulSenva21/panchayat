@@ -4,15 +4,17 @@
 //    and only after checking that each is still the same process (pid + start time): no other Node.js,
 //    PostgreSQL, Redis or Next.js process is ever signalled, even if it uses the same ports.
 // 2. Asks the dev:all supervisor to stop (SIGTERM). It runs its normal shutdown, the same as Ctrl+C:
-//    websites, then API, then Redis. This script reports each service as it goes.
+//    websites, then API, then Redis, then PostgreSQL. This script reports each service as it goes.
 // 3. Only if the supervisor is gone or does not finish in time, stops the recorded process groups
 //    itself in the same order with the same signals, and forces (SIGKILL) only what is still running
 //    after the grace period.
+// 4. Finally, ALWAYS (even if a step above failed, and when nothing was recorded): brew services stop
+//    postgresql@15, then confirms 127.0.0.1:5433 has closed. PostgreSQL is a MACHINE-LEVEL Homebrew
+//    service: this affects every other program using it. Only brew stops it; its process is never
+//    signalled and its data is never touched. A PostgreSQL not started by Homebrew is left running.
 //
-// Safe to run again and when nothing is running. Data: PostgreSQL is the persistent Homebrew server
-// (127.0.0.1:5433), which dev:all never starts, so it is never stopped here and its data is never
-// touched (stop it yourself with `brew services stop postgresql@15`). Redis runs in memory: its
-// contents (sign-in codes, rate limits, caches) are discarded when it stops.
+// Safe to run again and when nothing is running. Redis runs in memory: its contents (sign-in codes,
+// rate limits, caches) are discarded when it stops.
 import { openSync, closeSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { spawnSync } from 'node:child_process';
@@ -25,13 +27,16 @@ import {
   SERVICES,
   startTimeOf,
   STOP_LOCK,
+  stopPostgres,
 } from './dev-state.mjs';
 
 const PORTS = { API: 3000, 'Admin website': 3001, 'Public website': 3002, Redis: 6379 };
-/** The persistent PostgreSQL: reported, never stopped. */
-const POSTGRES_PORT = 5433;
-/** The supervisor's own shutdown takes at most about 10 + 10 + 10 + 20 s plus 3 s per step. */
-const SUPERVISOR_TIMEOUT_MS = 75_000;
+/**
+ * The supervisor's own shutdown takes at most about 10 + 10 + 10 + 20 s plus 3 s per step, then stopping
+ * PostgreSQL (usually a few seconds; brew may take up to 60 s and the port 30 s more in the worst case,
+ * after which this script stops PostgreSQL itself).
+ */
+const SUPERVISOR_TIMEOUT_MS = 110_000;
 
 const tty = process.stdout.isTTY === true;
 const paint = (format, text) => (tty ? styleText(format, text, { validateStream: false }) : text);
@@ -39,6 +44,13 @@ const say = (message) => process.stdout.write(`${paint('bold', '[dev:stop]')} ${
 const ok = (message) => say(paint('green', `✔ ${message}`));
 const warn = (message) => say(paint('yellow', `! ${message}`));
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
+const postgresLog = {
+  say,
+  ok,
+  warn,
+  fail: (message) => say(paint('red', `✖ ${message}`)),
+  output: (line) => say(`${paint('dim', '[brew]')} ${line}`),
+};
 
 /**
  * A recorded service group that is still ours: its leader is the recorded process, or the leader has
@@ -98,11 +110,6 @@ async function reportForeignPorts() {
       warn(`Port ${port} (${name}) is in use by ${holder(port)}: not recorded by npm run dev:all, so left running.`);
     }
   }
-  say(
-    (await portOpen(POSTGRES_PORT, '127.0.0.1'))
-      ? `PostgreSQL 127.0.0.1:${POSTGRES_PORT} keeps running with its data (managed by Homebrew, not by dev:all).`
-      : `PostgreSQL 127.0.0.1:${POSTGRES_PORT} is not running (start it: brew services start postgresql@15).`,
-  );
 }
 
 /** Stops one recorded group directly (fallback): the service's own signal, then SIGTERM, then SIGKILL. */
@@ -146,7 +153,8 @@ function takeLock() {
   }
 }
 
-async function main() {
+/** The development services recorded by dev:all; resolves with 0 (all stopped), 1, or 'waited'. */
+async function stopServices() {
   const state = readState();
   if (!state) {
     say('Nothing to stop: no services started by npm run dev:all are recorded.');
@@ -157,8 +165,8 @@ async function main() {
   if (!takeLock()) {
     say('Another npm run dev:stop is already stopping the services; waiting for it …');
     await waitFor(() => readState() === null, SUPERVISOR_TIMEOUT_MS + 60_000);
-    say(readState() === null ? 'Done.' : 'Still running: run npm run dev:stop again.');
-    return readState() === null ? 0 : 1;
+    say(readState() === null ? 'The other npm run dev:stop has finished.' : 'Still running: run npm run dev:stop again.');
+    return readState() === null ? 'waited' : 1;
   }
 
   try {
@@ -174,7 +182,7 @@ async function main() {
     }
 
     if (supervisor) {
-      say(`Asking npm run dev:all (pid ${supervisor.pid}) to stop: websites, then API, then Redis …`);
+      say(`Asking npm run dev:all (pid ${supervisor.pid}) to stop: websites, then API, then Redis, then PostgreSQL …`);
       send(supervisor.pid, 'SIGTERM');
       // Report each service as its process group empties, in the order dev:all stops them.
       const reported = new Set();
@@ -216,12 +224,43 @@ async function main() {
       return 1;
     }
     removeState(state.supervisor?.pid);
-    ok('All services stopped.');
+    ok('All development services stopped.');
     await reportForeignPorts();
     return 0;
   } finally {
     rmSync(STOP_LOCK, { force: true });
   }
+}
+
+async function main() {
+  let code;
+  try {
+    code = await stopServices();
+  } catch (error) {
+    warn(`Stopping the services failed: ${error?.message ?? error}`);
+    code = 1;
+  }
+  // Always attempted, even when a step above failed or nothing was recorded; when PostgreSQL is already
+  // stopped (by dev:all's own shutdown or an earlier dev:stop) this only reports that.
+  let postgres = { ok: true };
+  try {
+    postgres = await stopPostgres(postgresLog);
+  } catch (error) {
+    postgres = { ok: false };
+    warn(`Stopping PostgreSQL failed: ${error?.message ?? error}`);
+  }
+  if (code === 'waited') code = 0;
+  if (!postgres.ok) code = 1;
+  if (code === 0) {
+    ok(
+      postgres.how === 'outside-homebrew'
+        ? 'Done: all development services stopped; PostgreSQL left running (not started by Homebrew).'
+        : 'Done: all development services and PostgreSQL are stopped.',
+    );
+  } else {
+    warn('Finished with problems (see above).');
+  }
+  return code;
 }
 
 main().then(

@@ -1,18 +1,19 @@
 // Starts the whole local development stack with one command, in order:
 //
-//   0. PostgreSQL check        the PERSISTENT PostgreSQL 15 from Homebrew at 127.0.0.1:5433, named by
-//                              DATABASE_URL in server/.env, must be running and accept that login. It
-//                              is not started or stopped here (brew services start postgresql@15), and
-//                              there is no fallback to a temporary database: startup stops instead.
+//   0. PostgreSQL              brew services start postgresql@15 (the persistent PostgreSQL 15 at
+//                              127.0.0.1:5433; skipped when it is already running), then waits until the
+//                              database named by DATABASE_URL in server/.env accepts that login and is
+//                              UTF8. There is no fallback to a temporary database: startup stops instead.
 //   1. Redis                   server: npm run services:redis        (in memory; discarded on exit)
 //   2. database migrations     server: npm run prisma:migrate:deploy (prisma migrate deploy: applies
 //                                                                     pending migrations, never resets)
 //   3. NestJS API              server: npm run start:dev             (waits for /api/v1/health/ready)
 //   4. Admin + Public websites web:    npm run dev:admin / dev:public
 //
-// Ctrl+C here, or `npm run dev:stop` in another terminal, stops what this script started, in reverse
-// order (websites, API, then Redis). PostgreSQL and its data are never stopped or touched. If any step
-// fails or any process exits on its own, the rest is stopped and the exit code is 1. What is running is
+// Ctrl+C here, or `npm run dev:stop` in another terminal, stops everything in reverse order (websites,
+// API, Redis, then brew services stop postgresql@15). PostgreSQL is a MACHINE-LEVEL service: stopping it
+// affects every other program using it; its data is never touched. If any step fails or any process
+// exits on its own, the rest (PostgreSQL included) is stopped and the exit code is 1. What is running is
 // recorded in pc/.dev/dev-all.json (see dev-state.mjs) for dev:stop; the record is removed once
 // everything has stopped. The API, migrations and npm run dev:make-admin all read the same
 // DATABASE_URL from server/.env; only its host, port and database name are ever printed.
@@ -25,26 +26,34 @@ import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { styleText } from 'node:util';
-import { readState, removeState, SERVICES, startTimeOf, writeState } from './dev-state.mjs';
+import {
+  POSTGRES,
+  POSTGRES_LOG,
+  readState,
+  removeState,
+  SERVICES,
+  startPostgres,
+  startTimeOf,
+  stopPostgres,
+  writeState,
+} from './dev-state.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SERVER = join(ROOT, 'server');
 const WEB = join(ROOT, 'web');
 
 const PORTS = { api: 3000, admin: 3001, public: 3002, redis: 6379 };
-/** The persistent development database (Homebrew PostgreSQL 15). */
-const POSTGRES = { host: '127.0.0.1', port: 5433, service: 'postgresql@15' };
-const POSTGRES_NOT_RUNNING = `PostgreSQL is not running. Start it using: brew services start ${POSTGRES.service}`;
 const URLS = {
   api: `http://localhost:${PORTS.api}/api/v1`,
   admin: `http://localhost:${PORTS.admin}`,
   public: `http://localhost:${PORTS.public}`,
 };
-const TIMEOUTS = { services: 120_000, api: 180_000, web: 120_000 };
+const TIMEOUTS = { postgres: 60_000, services: 120_000, api: 180_000, web: 120_000 };
+const POSTGRES_NOT_RUNNING = `PostgreSQL did not accept connections within ${TIMEOUTS.postgres / 1000} s of brew services start ${POSTGRES.service} (log: ${POSTGRES_LOG})`;
 /** How long each stop step may take before the process group is killed. */
 const GRACE_MS = { web: 10_000, api: 10_000, services: 20_000 };
 
-const COLORS = { dev: 'bold', redis: 'blue', migrate: 'magenta', api: 'green', admin: 'cyan', public: 'yellow' };
+const COLORS = { dev: 'bold', postgres: 'white', redis: 'blue', migrate: 'magenta', api: 'green', admin: 'cyan', public: 'yellow' };
 const tty = process.stdout.isTTY === true;
 const paint = (format, text) => (tty ? styleText(format, text, { validateStream: false }) : text);
 const label = (name) => paint(COLORS[name] ?? 'bold', `[${name}]`.padEnd(10));
@@ -58,6 +67,14 @@ function say(message) {
 function fail(message) {
   process.stderr.write(`${label('dev')}${paint('red', `✖ ${message}`)}\n`);
 }
+/** Log callbacks for the PostgreSQL helpers in dev-state.mjs; brew's own output is labelled [postgres]. */
+const postgresLog = {
+  say,
+  ok: (message) => say(paint('green', `✔ ${message}`)),
+  warn: (message) => say(paint('yellow', `! ${message}`)),
+  fail,
+  output: (line) => process.stdout.write(`${label('postgres')}${mask(line)}\n`),
+};
 
 // ---------------------------------------------------------------------------------------------------
 // Child processes
@@ -73,6 +90,10 @@ function record(name, pid) {
 /** @type {Map<string, { child: import('node:child_process').ChildProcess, recent: string[], exited: boolean, code: number | null, signal: string | null, expectedExit: boolean, exitPromise: Promise<void> }>} */
 const running = new Map();
 let shuttingDown = false;
+/** Set once startup reaches PostgreSQL; from then on every shutdown also stops it. */
+let postgresTouched = false;
+/** The `brew services start` in progress, if any: shutdown waits for it before stopping PostgreSQL. */
+let postgresStarting = null;
 
 /** Environment for the children: settings that would override server/.env or the fixed ports are removed. */
 function childEnv() {
@@ -151,8 +172,13 @@ function signal(entry, sig, group = false) {
   }
 }
 
+/**
+ * A referenced timer on purpose: while startup waits for a service whose process has already exited, it
+ * is the only thing keeping Node.js running. (Unref'd, Node.js exited with code 0 right there, skipping
+ * the error report and the cleanup.) The script always ends through process.exit().
+ */
 function delay(ms) {
-  return new Promise((done) => setTimeout(done, ms).unref());
+  return new Promise((done) => setTimeout(done, ms));
 }
 
 /**
@@ -183,15 +209,39 @@ async function stop(name, first, graceMs) {
 async function shutdown(exitCode) {
   if (shuttingDown) return;
   shuttingDown = true;
-  say('Stopping: websites, then API, then Redis (PostgreSQL keeps running) …');
-  await Promise.all([stop('admin', 'SIGTERM', GRACE_MS.web), stop('public', 'SIGTERM', GRACE_MS.web)]);
-  await stop('migrate', 'SIGTERM', GRACE_MS.api);
-  await stop('api', 'SIGTERM', GRACE_MS.api);
-  // SIGINT to the npm process only: local-services.mjs then stops Redis itself. PostgreSQL is not a
-  // child of this script and is never signalled.
-  await stop('redis', 'SIGINT', GRACE_MS.services);
+  say(
+    postgresTouched
+      ? 'Stopping: websites, then API, then Redis, then PostgreSQL …'
+      : 'Stopping: websites, then API, then Redis …',
+  );
+  try {
+    await Promise.all([stop('admin', 'SIGTERM', GRACE_MS.web), stop('public', 'SIGTERM', GRACE_MS.web)]);
+    await stop('migrate', 'SIGTERM', GRACE_MS.api);
+    await stop('api', 'SIGTERM', GRACE_MS.api);
+    // SIGINT to the npm process only: local-services.mjs then stops Redis itself.
+    await stop('redis', 'SIGINT', GRACE_MS.services);
+  } catch (error) {
+    exitCode = 1;
+    fail(`Stopping the services failed: ${error?.message ?? error}`);
+  }
+  // Attempted even when a step above failed. PostgreSQL is a Homebrew service, never signalled here.
+  let postgresOk = true;
+  if (postgresTouched) {
+    try {
+      await postgresStarting;
+      postgresOk = (await stopPostgres(postgresLog)).ok;
+    } catch (error) {
+      postgresOk = false;
+      fail(`Stopping PostgreSQL failed: ${error?.message ?? error}`);
+    }
+    if (!postgresOk) {
+      exitCode = 1;
+      fail(`PostgreSQL may still be running: run npm run dev:stop, or brew services stop ${POSTGRES.service}.`);
+    }
+  }
   removeState(process.pid);
-  say(exitCode === 0 ? 'All services stopped.' : 'All services stopped after the error above.');
+  const what = postgresTouched && postgresOk ? 'All services and PostgreSQL' : 'All services';
+  say(exitCode === 0 ? `${what} stopped.` : `${what} stopped after the error above.`);
   process.exit(exitCode);
 }
 
@@ -205,6 +255,9 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     if (firstInterruptAt !== 0) {
       fail('Second interrupt: killing everything now.');
       for (const entry of running.values()) signal(entry, 'SIGKILL', true);
+      if (postgresTouched) {
+        fail(`PostgreSQL was not stopped and may still be running: run npm run dev:stop (or brew services stop ${POSTGRES.service}).`);
+      }
       process.exit(130);
     }
     firstInterruptAt = now;
@@ -388,7 +441,7 @@ async function checkDatabase() {
     const code = error?.code;
     const where = `${target.host}:${target.port}`;
     if (['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'EHOSTUNREACH'].includes(code) || /timeout/i.test(String(error?.message))) {
-      return { ok: false, problem: `${POSTGRES_NOT_RUNNING}  (nothing accepts connections at ${where})` };
+      return { ok: false, retry: true, problem: `${POSTGRES_NOT_RUNNING}  (nothing accepts connections at ${where})` };
     }
     if (code === '3D000') {
       return {
@@ -402,7 +455,9 @@ async function checkDatabase() {
         problem: `PostgreSQL at ${where} refused the role and password in server/.env DATABASE_URL (authentication failed). Check DATABASE_URL.`,
       };
     }
-    if (code === '57P03') return { ok: false, problem: `PostgreSQL at ${where} is still starting; try again in a moment.` };
+    if (code === '57P03') {
+      return { ok: false, retry: true, problem: `PostgreSQL at ${where} was still starting after ${TIMEOUTS.postgres / 1000} s.` };
+    }
     return {
       ok: false,
       problem: `Could not use the database at ${where} (${code ?? 'error'}). Check that PostgreSQL 15 is running and server/.env DATABASE_URL.`,
@@ -450,19 +505,32 @@ async function main() {
   };
   writeState(state);
 
-  // 0. The persistent PostgreSQL (checked, never started or stopped here; no fallback).
-  say(`Checking PostgreSQL at ${target.host}:${target.port}, database "${target.name}" …`);
-  const database = await checkDatabase();
-  if (!database.ok) {
-    fail(database.problem);
-    fail('Nothing was started.');
-    removeState(process.pid);
-    process.exit(1);
+  // 0. The persistent PostgreSQL: started through Homebrew, then checked (no fallback). From here on any
+  //    shutdown, including a failed startup, also stops it.
+  postgresTouched = true;
+  postgresStarting = startPostgres(postgresLog);
+  let started;
+  try {
+    started = await postgresStarting;
+  } catch (error) {
+    started = { ok: false, problem: `Starting PostgreSQL failed: ${error?.message ?? error}` };
   }
+  if (shuttingDown) return;
+  if (!started.ok) return abort('postgres', started.problem);
+  say(`Waiting for PostgreSQL at ${target.host}:${target.port}, database "${target.name}" …`);
+  let database;
+  const deadline = Date.now() + TIMEOUTS.postgres;
+  for (;;) {
+    database = await checkDatabase();
+    if (shuttingDown) return;
+    if (database.ok || !database.retry || Date.now() >= deadline) break;
+    await delay(500);
+  }
+  if (!database.ok) return abort('postgres', database.problem);
   say(
     paint(
       'green',
-      `✔ PostgreSQL ${database.version.split(' ')[0]} at ${target.host}:${target.port}, database "${target.name}" (persistent).`,
+      `✔ PostgreSQL ${database.version.split(' ')[0]} at ${target.host}:${target.port}, database "${target.name}" is ready (persistent).`,
     ),
   );
 
@@ -569,7 +637,7 @@ async function main() {
   line('Admin', URLS.admin);
   line('Public', URLS.public);
   say(
-    `  PostgreSQL ${target.host}:${target.port}/${target.name}: persistent (Homebrew; keeps running after dev:stop).`,
+    `  PostgreSQL ${target.host}:${target.port}/${target.name}: persistent data (Homebrew ${POSTGRES.service}; stopped again by Ctrl+C / dev:stop).`,
   );
   say(`  Redis 127.0.0.1:${PORTS.redis}: in memory, discarded on exit (sign-in codes, rate limits, caches).`);
   say('  Sign-in codes appear in the [api] log (console SMS driver). Press Ctrl+C (or run npm run dev:stop) to stop everything.');
